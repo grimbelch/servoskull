@@ -73,7 +73,9 @@ word → Whisper → Claude with tools → ElevenLabs/Piper speech, plus a round
   `audio.record()`; the recording is streamed to OpenAI's realtime transcription
   session by `transcribe.StreamingTranscriber` while it is captured, with the
   batch `transcribe()` as the fallback. `tests/fixtures/speech_22k.wav` is a real
-  spoken sentence for testing either.
+  spoken sentence for testing either. With `STT_BASE_URL` set (an OpenAI-compatible
+  local Whisper server such as Speaches) `transcribe()` goes there first, OpenAI is
+  only the fallback, and the realtime stream is not used.
 - Requests handled without the model (dice, Spotify, settings, confirmations) are
   matched by pure functions in `core/intents.py` and dispatched by the
   `_LOCAL_INTENTS` table in `core/main.py` to `_h_*` handlers. A new one needs a

@@ -1,7 +1,8 @@
 """Speech-to-text.
 
-transcribe(wav) is the batch call: the whole recording goes to OpenAI and the
-text comes back. StreamingTranscriber sends the audio while it is still being
+transcribe(wav) is the batch call: the whole recording goes to a local Whisper
+server when STT_BASE_URL is set (OpenAI only if that server is unreachable), or
+to OpenAI otherwise, and the text comes back. StreamingTranscriber sends the audio while it is still being
 recorded (OpenAI's realtime transcription session over a websocket), so the
 transcript is usually ready the moment the speaker stops; anything that goes
 wrong with it makes finish() return None and the caller falls back to the batch
@@ -96,8 +97,62 @@ def _postprocess(text: str, source: str) -> str:
     return text
 
 
+# ── Local Whisper server (OpenAI-compatible, e.g. Speaches) ─────────────────────
+
+_local_client = None
+_local_client_url = None
+# After a failure the local server is rested for a while, so a box that is down
+# costs one timeout rather than one per command.
+LOCAL_COOLDOWN = 60.0
+_local_retry_at = 0.0
+
+
+def local_configured() -> bool:
+    return bool(config.STT_BASE_URL)
+
+
+def _get_local_client():
+    global _local_client, _local_client_url
+    if _local_client is None or _local_client_url != config.STT_BASE_URL:
+        from openai import OpenAI
+        # A command takes the GPU well under a second; a longer wait means the
+        # server is down or still loading, and OpenAI can answer instead.
+        _local_client = OpenAI(base_url=config.STT_BASE_URL, api_key="local",
+                               timeout=8.0, max_retries=0)
+        _local_client_url = config.STT_BASE_URL
+    return _local_client
+
+
+def _transcribe_local(wav_bytes: bytes) -> str:
+    audio_file = io.BytesIO(wav_bytes)
+    audio_file.name = "audio.wav"
+    t0 = time.monotonic()
+    result = _get_local_client().audio.transcriptions.create(
+        model=config.STT_LOCAL_MODEL,
+        file=audio_file,
+        prompt=_prompt(),
+        language="en",
+    )
+    print(f"[stt] Local Whisper answered in {time.monotonic() - t0:.2f}s.")
+    return result.text
+
+
 def transcribe(wav_bytes: bytes) -> str:
-    """Send WAV bytes to OpenAI and return the transcript, or '' on hallucination."""
+    """Transcribe WAV bytes and return the text, or '' on hallucination.
+
+    With STT_BASE_URL set the local server is tried first; if it fails and an
+    OpenAI key is configured, OpenAI transcribes instead (and the local server is
+    skipped for LOCAL_COOLDOWN seconds). Without a key the local error is raised."""
+    global _local_retry_at
+    if local_configured() and time.monotonic() >= _local_retry_at:
+        try:
+            return _postprocess(_transcribe_local(wav_bytes), "Local Whisper")
+        except Exception as e:
+            if not config.OPENAI_API_KEY:
+                raise
+            _local_retry_at = time.monotonic() + LOCAL_COOLDOWN
+            print(f"[stt] Local Whisper failed ({type(e).__name__}: {e}) — using OpenAI "
+                  f"for the next {LOCAL_COOLDOWN:.0f}s.")
     audio_file = io.BytesIO(wav_bytes)
     audio_file.name = "audio.wav"
     result = _get_client().audio.transcriptions.create(
@@ -117,7 +172,9 @@ _ABORT = object()
 
 
 def streaming_available() -> bool:
-    return bool(config.STT_STREAMING and config.OPENAI_API_KEY)
+    # A local server replaces the OpenAI stream (it would send the audio to the
+    # cloud anyway, which is what the local server is there to avoid).
+    return bool(config.STT_STREAMING and config.OPENAI_API_KEY and not local_configured())
 
 
 class StreamingTranscriber:

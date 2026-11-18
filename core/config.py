@@ -276,6 +276,13 @@ STT_MODEL = _cfg("STT_MODEL", "whisper-1")
 # so the transcript is ready when the speaker stops (falls back to STT_MODEL).
 STT_STREAMING = _cfg("STT_STREAMING", "true").lower() == "true"
 STT_STREAMING_MODEL = _cfg("STT_STREAMING_MODEL", "gpt-4o-mini-transcribe")
+# A local Whisper server with an OpenAI-compatible API (e.g. Speaches on a GPU box:
+# "http://192.168.0.100:8000/v1"). When set, every recording is transcribed there
+# first — locally, with no per-minute cost — and OpenAI is only the fallback when the
+# server can't be reached. Streaming to OpenAI is skipped: a GPU transcribes a short
+# command in well under a second after it ends, about as fast as the stream.
+STT_BASE_URL = _cfg("STT_BASE_URL", "")
+STT_LOCAL_MODEL = _cfg("STT_LOCAL_MODEL", "Systran/faster-distil-whisper-large-v3")
 
 # ── Text-to-speech ───────────────────────────────────────────────────────────────
 # "piper" (local, free) or "elevenlabs" (cloud, quota-limited)
