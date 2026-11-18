@@ -1608,7 +1608,11 @@ def _run_local_intents(turn: _Turn) -> bool:
         pending_maintenance=turn.pending_maintenance is not None,
         eye_styles=display.eye_style_phrases(),
     )
+    from core import home_assistant
+    household_audio = home_assistant.targets_household_audio(turn.text)
     for matcher, handler in _LOCAL_INTENTS:
+        if household_audio and matcher in (intents.spotify_control, intents.spotify_volume, intents.volume):
+            continue
         intent = matcher(turn.text, ctx)
         if intent is None:
             continue

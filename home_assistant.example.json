@@ -1,0 +1,11 @@
+{
+  "url": "http://homeassistant.local:8123",
+  "entities": {
+    "switch.couch_lamp": ["turn_on", "turn_off"],
+    "light.outdoor_lights": ["turn_on", "turn_off", "brightness"],
+    "media_player.library": ["media_play", "media_pause", "media_next_track", "media_previous_track", "volume_set"],
+    "script.good_night": ["run"],
+    "climate.thermostat": []
+  },
+  "audio_target_aliases": ["library", "kitchen speaker", "living room speaker"]
+}

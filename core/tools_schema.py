@@ -855,6 +855,8 @@ def build_tools() -> list[dict]:
         }
     },
     ]
+    from core import home_assistant
+    base_tools.extend(home_assistant.get_tools())
     base_tools.extend(wfrp.tools.TOOLS)
     if _brain_module and hasattr(_brain_module, 'get_tools'):
         core_names = {t["name"] for t in base_tools}

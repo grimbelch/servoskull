@@ -1796,6 +1796,8 @@ _TOOL_REGISTRY = {
     "play_idle_animation": _tool_play_idle_animation,
     "purge_identity": _tool_purge_identity,
 }
+from core import home_assistant
+_TOOL_REGISTRY.update(home_assistant.HANDLERS)
 _TOOL_REGISTRY.update(wfrp.tools.HANDLERS)
 if _brain_module and hasattr(_brain_module, 'get_handlers'):
     _TOOL_REGISTRY.update(_brain_module.get_handlers())
