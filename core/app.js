@@ -55,8 +55,39 @@
             try { return localStorage.getItem('servoskull_web_audio_enabled'); } catch(e) { return null; }
         })();
         let webAudioEnabled = _savedWebAudio !== null ? (_savedWebAudio === 'true') : true;
-        let lastAudioId = 0;
+        let lastAudioId = null;
+        const webAudioQueue = [];
+        let webAudioPlaying = false;
         let currentAudioObj = null;
+
+        function playNextWebAudio() {
+            if (!webAudioEnabled || webAudioPlaying || !webAudioQueue.length) return;
+            const id = webAudioQueue.shift();
+            const clip = new Audio('/api/last_speech.wav?id=' + id);
+            currentAudioObj = clip;
+            webAudioPlaying = true;
+            const done = () => {
+                if (currentAudioObj !== clip) return;
+                currentAudioObj = null;
+                webAudioPlaying = false;
+                playNextWebAudio();
+            };
+            clip.onended = done;
+            clip.onerror = done;
+            clip.play().catch(error => {
+                if (currentAudioObj !== clip) return;
+                currentAudioObj = null;
+                webAudioPlaying = false;
+                if (error.name === 'NotAllowedError') {
+                    // Keep the sentence until a user gesture permits audio.
+                    webAudioQueue.unshift(id);
+                } else {
+                    console.log('Web audio playback:', error);
+                    playNextWebAudio();
+                }
+            });
+        }
+        document.addEventListener('click', playNextWebAudio);
 
         function updateWebAudioUI() {
             const btn = document.getElementById('web-audio-btn');
@@ -67,8 +98,11 @@
             } else {
                 btn.innerText = '🔇 WEB AUDIO: DISABLED';
                 btn.style.color = 'var(--dim-green)';
+                webAudioQueue.length = 0;
+                webAudioPlaying = false;
                 if (currentAudioObj) {
                     currentAudioObj.pause();
+                    currentAudioObj = null;
                 }
             }
         }
@@ -111,22 +145,19 @@
                 if (!data) return;
                 o7MarkLink(true);
                 
-                // Stream Web Vox Audio if new speech generated
-                if (data.audio_id && data.audio_id > lastAudioId) {
-                    if (lastAudioId === 0) {
-                        lastAudioId = data.audio_id;
-                    } else {
-                        lastAudioId = data.audio_id;
-                        if (webAudioEnabled) {
-                            if (currentAudioObj) {
-                                currentAudioObj.pause();
-                            }
-                            currentAudioObj = new Audio('/api/last_speech.wav?id=' + data.audio_id);
-                            currentAudioObj.play().catch(e => console.log('Web audio playback:', e));
-                        }
+                // Baseline once, including zero: never discard the first new clip.
+                const ids = data.audio_ids || (data.audio_id ? [data.audio_id] : []);
+                if (lastAudioId === null) {
+                    lastAudioId = ids.length ? Math.max(...ids) : (data.audio_id || 0);
+                } else {
+                    for (const id of ids) {
+                        if (id <= lastAudioId) continue;
+                        lastAudioId = id;
+                        if (webAudioEnabled) webAudioQueue.push(id);
                     }
+                    playNextWebAudio();
                 }
-                
+
                 // Dynamic DOM element queries
                 const elMaster = document.getElementById('master-val');
                 if (elMaster && data.master) elMaster.innerText = String(data.master).toUpperCase();

@@ -29,6 +29,8 @@ _vox_lock = threading.RLock()
 _latest_audio_bytes: bytes | None = None
 _latest_audio_id: int = 0
 _audio_lock = threading.Lock()
+_audio_history = collections.OrderedDict()
+_audio_history_bytes = 0
 
 
 # ── Web remote access control ─────────────────────────────────────────────────────
@@ -209,17 +211,32 @@ __MESSAGE__
 
 
 def publish_web_audio(wav_bytes: bytes) -> None:
-    global _latest_audio_bytes, _latest_audio_id
+    global _latest_audio_bytes, _latest_audio_id, _audio_history_bytes
     if not wav_bytes:
         return
     with _audio_lock:
         _latest_audio_bytes = wav_bytes
-        _latest_audio_id = int(time.time() * 1000)
+        _latest_audio_id = max(_latest_audio_id + 1, int(time.time() * 1000))
+        _audio_history[_latest_audio_id] = wav_bytes
+        _audio_history_bytes += len(wav_bytes)
+        while len(_audio_history) > 64 or (_audio_history_bytes > 16 * 1024 * 1024 and len(_audio_history) > 1):
+            _, old = _audio_history.popitem(last=False)
+            _audio_history_bytes -= len(old)
 
 
 def get_latest_web_audio() -> tuple[bytes | None, int]:
     with _audio_lock:
         return _latest_audio_bytes, _latest_audio_id
+
+
+def get_web_audio_ids():
+    with _audio_lock:
+        return list(_audio_history)
+
+
+def get_web_audio_clip(clip_id):
+    with _audio_lock:
+        return _audio_history.get(clip_id)
 
 
 def log_vox(speaker: str, text: str, timestamp: str | None = None) -> None:
@@ -1043,6 +1060,7 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             "vox_logs": get_vox_logs(),
             "camera_active": (lambda: getattr(sys.modules.get("core.camera"), "is_camera_active", lambda: False)())() if "core.camera" in sys.modules else (config.data_path("latest_frame.jpg").exists() and (time.time() - config.data_path("latest_frame.jpg").stat().st_mtime) < 60.0),
             "audio_id": get_latest_web_audio()[1],
+            "audio_ids": get_web_audio_ids(),
             "proximity": get_proximity(),
             "wifi": (lambda: getattr(sys.modules.get("core.wifi_provisioner"), "get_status", lambda: {})())() if "core.wifi_provisioner" in sys.modules else {},
             "is_configured": config.is_configured(),
@@ -1429,7 +1447,14 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/last_speech.wav"):
-            wav_bytes, _ = get_latest_web_audio()
+            from urllib.parse import urlsplit, parse_qs
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                clip_id = int(query["id"][0]) if "id" in query else None
+            except (ValueError, IndexError):
+                self.send_error(400, "Invalid audio id")
+                return
+            wav_bytes = get_web_audio_clip(clip_id) if clip_id is not None else get_latest_web_audio()[0]
             if wav_bytes:
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/wav")
