@@ -28,7 +28,7 @@ Simply speak the wake phrase — **"Servo-skull"** — and it wakes, ignites its
 | :--- | :--- |
 | **🗣️ In-Character Voice AI** | Wakes to *"Servo-skull"*, processing queries with Anthropic Claude and speaking aloud via local Piper or ElevenLabs text-to-speech. Formal, archaic, and devoted to the Emperor. |
 | **👁️ Computer Vision & Biometrics** | Arducam IMX708 autofocus camera for scene description (*"What do you see?"*), SFace facial recognition, and GMM voice profile identification. |
-| **💡 Physical Eye HUD & Candle LEDs** | GC9A01 1.28" circular IPS panel "machine-spirit eye" with 6 dynamic HUD animation states, 51 screensavers, and **Live Visual UP Alignment Mode (`▲`)** for precision rotation. Transistor-switched flame LEDs ignite on wake and extinguish on sleep. |
+| **💡 Physical Eye HUD & Candle LEDs** | GC9A01 1.28" circular IPS panel "machine-spirit eye" with 6 dynamic HUD animation states, 48 screensavers, and **Live Visual UP Alignment Mode (`▲`)** for precision rotation. Transistor-switched flame LEDs ignite on wake and extinguish on sleep. |
 | **📖 Offline Tabletop Rules Engine** | Instant lookup for **Warhammer 40,000 (11th ed.)**, **Necromunda**, **NetEpic**, and **Net Epic Armageddon** datasheets, stratagems, weapon traits, skills, and points. |
 | **🎲 Tabletop Dice Simulator** | Intercepts dice requests (standard, firepower, injury, scatter, order, save) with sound effects and projects vector-drawn alphanumeric outcomes directly onto the eye HUD. |
 | **🖨️ Bambu Lab 3D Printer Telemetry** | Secure local MQTT client monitoring active print progress, nozzle/bed temperatures, and vocalizing diagnostic HMS fault warnings. Includes **Step-by-Step Voice Pairing** (*"Connect to a new 3D printer"*). |
@@ -53,7 +53,7 @@ Omega-7 hosts a responsive, green-phosphor cogitator terminal accessible securel
 - **Vitals at a Glance**: CPU, core temperature, RAM, storage and printer gauges that turn amber then red as each one approaches trouble, plus the laser rangefinder, power-supply health, master, mood, silent mode and active game.
 - **Link Health**: A pill in the top bar says whether what you are looking at is live, stale or offline — the first thing worth knowing over a flaky remote link.
 - **Vox Log Channel**: Live streaming transcript of every verbal exchange, with quick rites, a copyable transcript, and a command line that remembers what you sent (`/` to focus, up/down to recall).
-- **Remote Commands & Visual Emulation**: Inject direct text commands or trigger any of the 51 visual screensavers on demand.
+- **Remote Commands & Visual Emulation**: Inject direct text commands or trigger any of the 49 visual screensavers on demand.
 - **Telemetry Console**: The unit's live log, with a follow toggle so an error stays on screen instead of scrolling away.
 - **Install to a Home Screen**: A web-app manifest and cog icon, so the terminal opens full-screen from a phone like an app. The CRT scanline overlay can be switched off for daylight legibility, and the whole layout reorders itself for a narrow screen.
 
@@ -148,7 +148,7 @@ Several tasks at once take turns on the right eye. A held light clears when you 
 <summary><b>🖥️ Visual Screensavers & Artwork Projection</b></summary>
 
 - **Trigger Screensaver**: *"Play the [screensaver_name] screensaver"*
-  - *Available*: `titan_duel`, `space_hulk_auspex`, `gothic_broadside`, `warp_translation`, `tyranid_swarm`, `necron_awakening`, `inquisitorial_dossier`, `cathedral_rose`, `underhive_descent`, `dreadnought_wake`, `battlezone`, `asteroids`, `canticle_rain`, `warp_core`, `cogitator_terminal`, `votive_candle`, `imperial_chronometer`, and more (51 in total).
+  - *Available*: `titan_duel`, `space_hulk_auspex`, `gothic_broadside`, `warp_translation`, `tyranid_swarm`, `necron_awakening`, `inquisitorial_dossier`, `battlezone`, `asteroids`, `canticle_rain`, `warp_core`, `cogitator_terminal`, `votive_candle`, `imperial_chronometer`, and more (49 in total).
 - **Project Artwork**: *"Display artwork of [Space Marine / Gang Name]"*
 </details>
 
