@@ -2029,10 +2029,11 @@ def _execute_purge_identity(name: str) -> str:
     purged_parts = []
     name_low = name.lower()
 
-    # 1. Purge face recognition data (case-insensitive sweep + leftover staging/backup dirs)
+    # 1. Purge face recognition data (delete dot-prefixed staging/backup dirs BEFORE live dir)
     face_purged = False
     if face_rec.FACES_DIR.exists():
-        for entry in list(face_rec.FACES_DIR.iterdir()):
+        entries = sorted(face_rec.FACES_DIR.iterdir(), key=lambda p: (not p.name.startswith("."), p.name.lower()))
+        for entry in entries:
             if not entry.is_dir():
                 continue
             ename = entry.name.lower()
@@ -2056,10 +2057,11 @@ def _execute_purge_identity(name: str) -> str:
         except Exception as e:
             print(f"[brain] Error retraining face_rec: {e}")
 
-    # 2. Purge voice recognition data (case-insensitive sweep + leftover staging/backup dirs)
+    # 2. Purge voice recognition data (delete dot-prefixed staging/backup dirs BEFORE live dir)
     voice_purged = False
     if speaker_id.VOICES_DIR.exists():
-        for entry in list(speaker_id.VOICES_DIR.iterdir()):
+        entries = sorted(speaker_id.VOICES_DIR.iterdir(), key=lambda p: (not p.name.startswith("."), p.name.lower()))
+        for entry in entries:
             if not entry.is_dir():
                 continue
             ename = entry.name.lower()
@@ -2096,8 +2098,13 @@ def _execute_purge_identity(name: str) -> str:
 
     if voice_purged or speaker_id.has_profile(name):
         try:
-            speaker_id.train_speaker_model()
-            purged_parts.append("vox (voice) profile")
+            train_res = speaker_id.train_speaker_model()
+            if train_res.lower().startswith(("failed", "training failed")):
+                print(f"[brain] speaker_id retrain after purge reported: {train_res}")
+            if not speaker_id.has_profile(name):
+                purged_parts.append("vox (voice) profile")
+            else:
+                print(f"[brain] Warning: voice profile '{name}' still present after purge attempt.")
         except Exception as e:
             print(f"[brain] Error retraining speaker_id: {e}")
 

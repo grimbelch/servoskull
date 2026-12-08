@@ -77,6 +77,7 @@ _db_lock = threading.RLock()
 _train_lock = threading.Lock()
 _retrain_in_progress = False
 _retrain_attempted = False
+_failed_model_sig: tuple[int, int, str] | None = None
 
 FACE_COSINE_THRESHOLD = float(getattr(config, "FACE_COSINE_THRESHOLD", 0.363))
 FACE_ID_MARGIN = float(getattr(config, "FACE_ID_MARGIN", 0.06))
@@ -429,11 +430,20 @@ def load_model(allow_background_retrain: bool = True) -> bool:
     kicks off a background retrain from raw enrollment photos rather than blocking
     startup/import.
     """
-    global _embeddings_db, _loaded_embedder, _retrain_attempted
+    global _embeddings_db, _loaded_embedder, _retrain_attempted, _failed_model_sig
     with _db_lock:
         if not MODEL_PATH.exists():
             _embeddings_db = {}
             _loaded_embedder = None
+            _failed_model_sig = None
+            return False
+        want_embedder = active_embedder_name()
+        try:
+            st = MODEL_PATH.stat()
+            sig = (st.st_mtime_ns, st.st_size, want_embedder)
+        except OSError:
+            sig = None
+        if sig is not None and sig == _failed_model_sig:
             return False
         try:
             with MODEL_PATH.open("rb") as f:
@@ -442,12 +452,12 @@ def load_model(allow_background_retrain: bool = True) -> bool:
             print(f"[face_rec] Failed to load model ({e}).")
             _embeddings_db = {}
             _loaded_embedder = None
+            _failed_model_sig = sig
             if allow_background_retrain and not _retrain_attempted and _has_enrollment_images():
                 _retrain_attempted = True
                 _trigger_background_retrain("corrupt model file")
             return False
 
-        want_embedder = active_embedder_name()
         if (
             isinstance(saved, dict)
             and saved.get("model_version") == MODEL_VERSION
@@ -461,6 +471,7 @@ def load_model(allow_background_retrain: bool = True) -> bool:
                     normalized[name] = clean
             _embeddings_db = normalized
             _loaded_embedder = want_embedder
+            _failed_model_sig = None
             print(
                 f"[face_rec] Loaded biometric database ({want_embedder}) with "
                 f"{len(_embeddings_db)} profile(s): {list(_embeddings_db.keys())}"
@@ -470,6 +481,7 @@ def load_model(allow_background_retrain: bool = True) -> bool:
         # Legacy unversioned dict or switched embedder backend.
         _embeddings_db = {}
         _loaded_embedder = None
+        _failed_model_sig = sig
         if allow_background_retrain and not _retrain_attempted and _has_enrollment_images():
             _retrain_attempted = True
             _trigger_background_retrain(
@@ -555,7 +567,7 @@ def train() -> str:
     purge or fresh enrollment and resurrect deleted profiles. If 0 profiles remain,
     clears both RAM cache and face_model.pkl.
     """
-    global _embeddings_db, _loaded_embedder
+    global _embeddings_db, _loaded_embedder, _failed_model_sig
     with _train_lock:
         if not FACES_DIR.exists():
             FACES_DIR.mkdir(parents=True, exist_ok=True)
@@ -622,6 +634,7 @@ def train() -> str:
             with _db_lock:
                 _embeddings_db = {}
                 _loaded_embedder = None
+                _failed_model_sig = None
                 try:
                     MODEL_PATH.unlink(missing_ok=True)
                 except Exception as e:
@@ -639,6 +652,7 @@ def train() -> str:
             with _db_lock:
                 _embeddings_db = db
                 _loaded_embedder = final_embedder
+                _failed_model_sig = None
             counts = ", ".join(f"{k}:{len(v)}" for k, v in db.items())
             extra = f" (skipped {skipped_unaligned} frame(s) with no detectable face)" if skipped_unaligned else ""
             return f"Successfully trained biometric database ({final_embedder}) with {len(db)} profile(s) [{counts}]{extra}."
@@ -771,5 +785,12 @@ def recognize(frame) -> str | None:
         return None
 
 
-# Load cached model on module import (never blocks startup with synchronous retraining)
-load_model(allow_background_retrain=True)
+# Load cached model on module import (never blocks startup with synchronous retraining;
+# skip background retrain under pytest so test imports never touch live user data).
+import sys as _sys  # noqa: E402
+_ALLOW_IMPORT_RETRAIN = (
+    "pytest" not in _sys.modules
+    and not os.getenv("PYTEST_CURRENT_TEST")
+    and os.getenv("OMEGA7_NO_IMPORT_RETRAIN", "").strip() != "1"
+)
+load_model(allow_background_retrain=_ALLOW_IMPORT_RETRAIN)

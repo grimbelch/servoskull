@@ -115,6 +115,7 @@ def data_path(name: str) -> pathlib.Path:
 
 
 _IDENTITY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 '\-]{0,39}")
+_RESERVED_IDENTITY_NAMES = frozenset({"unknown", "user"})
 
 
 def identity_name(name) -> str | None:
@@ -123,9 +124,13 @@ def identity_name(name) -> str | None:
     Names come from Claude's tool calls, so anything spoken (or injected through
     a search result) can end up here. Only letters, digits, spaces, hyphens and
     apostrophes are allowed, at most 40 characters, so a name can never be
-    "..", empty, or contain a path separator. Returns the cleaned name or None."""
+    "..", empty, or contain a path separator. Reserved placeholder labels
+    ("Unknown", "User") are also rejected so they can never be enrolled or purged.
+    Returns the cleaned name or None."""
     cleaned = " ".join(str(name or "").split())
     if not _IDENTITY_NAME_RE.fullmatch(cleaned) or not any(c.isalpha() for c in cleaned):
+        return None
+    if cleaned.lower() in _RESERVED_IDENTITY_NAMES:
         return None
     return cleaned
 
@@ -815,12 +820,20 @@ def set_silence_duration(seconds: float) -> str:
     _update_env_var("SILENCE_DURATION", str(SILENCE_DURATION))
     return f"Voice wait duration set to {SILENCE_DURATION} seconds."
 
-# Speaker identification GMM score threshold to reject untrained/unknown voices.
-# Since training samples average -52.0 to -53.0 on 13-dim MFCCs, a default of -60.0
-# provides a secure margin for clean matches while successfully rejecting noise/strangers.
-# Only used if no background model could be trained; normally speaker_id calibrates
-# a likelihood-ratio threshold against the background model when it trains.
+# ── Speaker recognition settings (neural ONNX embeddings) ────────────────────────
+# Legacy GMM-UBM knob kept only for backward compatibility with older .env files.
 SPEAKER_ID_THRESHOLD = float(_cfg("SPEAKER_ID_THRESHOLD", "-60.0"))
+# Pluggable neural speaker embedder backend (Apache-2.0 ONNX on shared onnxruntime):
+#   "resnet34"  — WeSpeaker ResNet34-LM (256-D, default: highest accuracy, +43 MiB RSS)
+#   "campplus"  — 3D-Speaker CAM++ (512-D, optional fast mode: ~3x faster, +55 MiB RSS)
+#   "onnx"      — Custom 80-mel Kaldi fbank ONNX model at SPEAKER_MODEL_PATH
+SPEAKER_MODEL = _cfg("SPEAKER_MODEL", "resnet34").strip().lower() or "resnet34"
+SPEAKER_MODEL_PATH = _cfg("SPEAKER_MODEL_PATH", "").strip()
+SPEAKER_COSINE_THRESHOLD = float(_cfg("SPEAKER_COSINE_THRESHOLD", "0.45"))
+# Scores in [threshold - band, threshold) abstain rather than accepting or evicting continuity.
+SPEAKER_AMBIGUITY_BAND = float(_cfg("SPEAKER_AMBIGUITY_BAND", "0.10"))
+# Minimum cosine gap between top-1 and runner-up enrolled speakers when >=2 profiles exist.
+SPEAKER_ID_MARGIN = float(_cfg("SPEAKER_ID_MARGIN", "0.06"))
 
 # ── Face recognition settings ────────────────────────────────────────────────────
 # Pluggable face embedder backend:

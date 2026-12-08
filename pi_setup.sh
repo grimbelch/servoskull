@@ -68,7 +68,7 @@ pip install --upgrade pip
 # through ONNX (models/servoskull.onnx), so install openWakeWord WITHOUT its deps and
 # provide the ONNX runtime (plus openWakeWord's other real deps) ourselves.
 pip install --no-deps openwakeword
-pip install onnxruntime tqdm requests scikit-learn
+pip install onnxruntime tqdm requests scikit-learn kaldi-native-fbank
 
 # Install Raspberry Pi 5 GPIO compatibility module (rpi-lgpio)
 echo "    Installing Pi 5 GPIO compatibility layer (rpi-lgpio)..."

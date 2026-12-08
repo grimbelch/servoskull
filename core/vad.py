@@ -31,6 +31,10 @@ class SileroVAD:
         opts.inter_op_num_threads = 1
         opts.intra_op_num_threads = 1
         opts.log_severity_level = 3
+        try:
+            opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        except Exception:
+            pass
         self._session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
         self._sr = np.array(SAMPLE_RATE, dtype=np.int64)
         self._lock = threading.Lock()
@@ -43,13 +47,22 @@ class SileroVAD:
             self._context = np.zeros(CONTEXT, dtype=np.float32)
             self._pending = np.zeros(0, dtype=np.float32)
 
+    @staticmethod
+    def _to_float32(samples_16k) -> np.ndarray:
+        x = np.asarray(samples_16k)
+        if x.ndim > 1:
+            x = x.reshape(-1)
+        if x.dtype == np.float32:
+            return x
+        if x.dtype == np.int16:
+            return x.astype(np.float32) / 32768.0
+        return x.astype(np.float32)
+
     def feed(self, samples_16k) -> float:
         """Score new 16 kHz mono audio (int16 or float in [-1, 1]); returns the highest
         speech probability among the complete 32 ms chunks it contained (0.0 if
         fewer than 512 new samples have accumulated)."""
-        x = np.asarray(samples_16k)
-        if x.dtype != np.float32:
-            x = x.astype(np.float32) / 32768.0 if x.dtype == np.int16 else x.astype(np.float32)
+        x = self._to_float32(samples_16k)
         best = 0.0
         with self._lock:
             buf = np.concatenate([self._pending, x]) if len(self._pending) else x
@@ -63,6 +76,31 @@ class SileroVAD:
                 best = max(best, float(out[0][0]))
             self._pending = buf[n * CHUNK:]
         return best
+
+    def chunk_probabilities(self, samples_16k) -> np.ndarray:
+        """Score a complete 16 kHz utterance statelessly and return per-32 ms probabilities.
+
+        Uses fresh local RNN state/context per call, so it never mutates streaming
+        `feed()` state even if called on the same instance.
+        """
+        x = self._to_float32(samples_16k)
+        if x.size == 0:
+            return np.zeros(0, dtype=np.float32)
+        rem = x.size % CHUNK
+        if rem:
+            x = np.pad(x, (0, CHUNK - rem), mode="constant")
+        n = x.size // CHUNK
+        probs = np.empty(n, dtype=np.float32)
+        state = np.zeros((2, 1, 128), dtype=np.float32)
+        context = np.zeros(CONTEXT, dtype=np.float32)
+        with self._lock:
+            for i in range(n):
+                chunk = x[i * CHUNK:(i + 1) * CHUNK]
+                x_in = np.concatenate([context, chunk]).reshape(1, CONTEXT + CHUNK)
+                out, state = self._session.run(None, {"input": x_in, "state": state, "sr": self._sr})
+                context = chunk[-CONTEXT:]
+                probs[i] = float(out[0][0])
+        return probs
 
 
 class EndOfSpeech:
@@ -95,9 +133,16 @@ _loaded: SileroVAD | None = None
 _load_lock = threading.Lock()
 _load_failed = False
 
+# Dedicated SileroVAD instance for offline utterance speech slicing (speaker_id,
+# benchmarks, enrollment). Kept completely separate from `_loaded` so speaker
+# verification or background migration never contends with live audio.record().
+_slicer: SileroVAD | None = None
+_slicer_lock = threading.Lock()
+_slicer_failed = False
+
 
 def load() -> SileroVAD | None:
-    """The shared detector, or None (with one log line) if it can't be loaded."""
+    """The shared detector for live audio.record(), or None if it can't be loaded."""
     global _loaded, _load_failed
     with _load_lock:
         if _loaded is None and not _load_failed:
@@ -108,3 +153,83 @@ def load() -> SileroVAD | None:
                 _load_failed = True
                 print(f"[vad] Silero VAD unavailable ({e}) — recording ends on RMS silence instead.")
         return _loaded
+
+
+def load_slicer() -> SileroVAD | None:
+    """Dedicated Silero VAD instance for utterance speech extraction (never shares load())."""
+    global _slicer, _slicer_failed
+    with _slicer_lock:
+        if _slicer is None and not _slicer_failed:
+            try:
+                _slicer = SileroVAD()
+            except Exception as e:
+                _slicer_failed = True
+                print(f"[vad] Silero speech slicer unavailable ({e}) — falling back to energy mask.")
+        return _slicer
+
+
+def _energy_speech_mask(x: np.ndarray) -> np.ndarray:
+    """Fallback per-chunk activity mask used only when Silero VAD ONNX is unavailable."""
+    n = (x.size + CHUNK - 1) // CHUNK
+    if n <= 0:
+        return np.zeros(0, dtype=bool)
+    rms = np.empty(n, dtype=np.float32)
+    for i in range(n):
+        seg = x[i * CHUNK : min(x.size, (i + 1) * CHUNK)]
+        rms[i] = float(np.sqrt(np.mean(seg * seg))) if seg.size else 0.0
+    p95 = float(np.percentile(rms, 95))
+    floor = max(0.015, p95 * 0.12)
+    return rms > floor
+
+
+def extract_speech_pcm(
+    samples_16k,
+    *,
+    threshold: float = 0.45,
+    pad_chunks: int = 2,
+) -> tuple[np.ndarray, float]:
+    """Return `(voiced_pcm_float32, voiced_secs)` from 16 kHz mono audio.
+
+    `voiced_secs` measures strictly the unpadded active speech duration (so isolated
+    clicks plus padding cannot inflate duration past speaker-ID gates), while
+    `voiced_pcm_float32` keeps `±pad_chunks` (default ±64 ms) around each active
+    span to preserve consonant onsets/offsets for the neural speaker embedder.
+    """
+    x = SileroVAD._to_float32(samples_16k)
+    if x.size == 0:
+        return np.zeros(0, dtype=np.float32), 0.0
+
+    slicer = load_slicer()
+    if slicer is not None:
+        probs = slicer.chunk_probabilities(x)
+        active = probs >= float(threshold)
+    else:
+        active = _energy_speech_mask(x)
+
+    n_chunks = active.size
+    if n_chunks == 0 or not np.any(active):
+        return np.zeros(0, dtype=np.float32), 0.0
+
+    active_samples = min(x.size, int(np.count_nonzero(active)) * CHUNK)
+    voiced_secs = active_samples / float(SAMPLE_RATE)
+
+    if pad_chunks > 0:
+        keep = active.copy()
+        idxs = np.flatnonzero(active)
+        for idx in idxs:
+            lo = max(0, int(idx) - pad_chunks)
+            hi = min(n_chunks, int(idx) + pad_chunks + 1)
+            keep[lo:hi] = True
+    else:
+        keep = active
+
+    spans = []
+    for i in np.flatnonzero(keep):
+        start = int(i) * CHUNK
+        end = min(x.size, start + CHUNK)
+        if end > start:
+            spans.append(x[start:end])
+
+    if not spans:
+        return np.zeros(0, dtype=np.float32), 0.0
+    return np.ascontiguousarray(np.concatenate(spans), dtype=np.float32), voiced_secs

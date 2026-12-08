@@ -67,6 +67,10 @@ models/boot_phrase.wav
 # voice is models/servoskull.onnx, which is tracked.
 models/en_GB-alan-medium.onnx
 models/en_GB-alan-medium.onnx.json
+# Neural speaker-ID ONNX weights (downloaded automatically into USER_DATA_DIR/models
+# or placed locally in models/ — never commit 26-29 MB weight blobs).
+models/wespeaker_*.onnx
+models/3dspeaker_*.onnx
 
 # Scratch and temporary scripts
 scratch/
@@ -97,6 +101,7 @@ games/wfrp/rules/modules/
 # Biometric data (face photos, trained face/voice models) must never be committed
 **/faces/
 *.pkl
+speaker_embeddings.npz
 
 # Games Workshop / Cubicle 7 rulebook text and artwork is copyrighted. It is built
 # locally (games/ingest_pdf.py, games/wfrp/extract) from books you own and stays on

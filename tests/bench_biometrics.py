@@ -155,70 +155,35 @@ def _slice_wav_segments(wav_path: pathlib.Path, duration_secs: float, max_slices
     return [_wav_bytes_from_samples(seg, sr) for seg in picked]
 
 
+def _builtin_tts_sfx_files(limit: int = 80) -> list[pathlib.Path]:
+    rng = random.Random(42)
+    corpus = sorted((REPO_DIR / "voice_training" / "wavs").glob("*.wav"))
+    phrases = sorted((REPO_DIR / "models" / "phrase_cache").glob("*/*.wav"))
+    effects = sorted((REPO_DIR / "sounds" / "SystemSounds").glob("*.wav")) + sorted(
+        (REPO_DIR / "personalities").glob("*/sounds/*.wav")
+    )
+    # Sample balanced slices across all three pools rather than slicing only the first pool.
+    n_effects = min(len(effects), max(10, limit // 5))
+    n_phrases = min(len(phrases), max(15, limit // 3))
+    n_corpus = min(len(corpus), max(0, limit - n_effects - n_phrases))
+    return (
+        rng.sample(corpus, n_corpus)
+        + rng.sample(phrases, n_phrases)
+        + rng.sample(effects, n_effects)
+    )
+
+
 def _score_voice_clip(speaker_id_mod, wav_bytes: bytes) -> dict[str, Any]:
     """Score a single WAV clip without mutating continuity state."""
     t0 = time.perf_counter()
-    if hasattr(speaker_id_mod, "identify_speaker_result"):
-        res = speaker_id_mod.identify_speaker_result(wav_bytes, update_continuity=False)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return {
-            "status": res.status,
-            "name": res.name,
-            "score": res.score,
-            "voiced_secs": res.voiced_secs,
-            "reason": res.reason,
-            "latency_ms": elapsed_ms,
-        }
-
-    # Legacy GMM-UBM read-only scoring (no continuity mutation)
-    voiced = speaker_id_mod._voiced_features(wav_bytes)
-    secs = len(voiced) / 100.0
-    if len(voiced) < speaker_id_mod._MIN_SPEECH_FRAMES:
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return {
-            "status": "abstain",
-            "name": None,
-            "score": None,
-            "voiced_secs": secs,
-            "reason": "too_short",
-            "latency_ms": elapsed_ms,
-        }
-    short = len(voiced) < speaker_id_mod._SHORT_SPEECH_FRAMES
-    ubm = getattr(speaker_id_mod, "_ubm", None)
-    models = getattr(speaker_id_mod, "_speaker_models", {})
-    thr = float(getattr(speaker_id_mod, "_llr_threshold", 0.0))
-    amb = float(getattr(speaker_id_mod, "_AMBIGUITY_BAND", 0.25))
-    if not models:
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return {"status": "abstain", "name": None, "score": None, "voiced_secs": secs,
-                "reason": "no_models", "latency_ms": elapsed_ms}
-    if ubm is None:
-        name, score = max(((n, float(g.score(voiced))) for n, g in models.items()), key=lambda t: t[1])
-        from core import config
-        if score >= config.SPEAKER_ID_THRESHOLD:
-            status, out_name, reason = "accept", name, "raw_accept"
-        elif short:
-            status, out_name, reason = "abstain", None, "short_low"
-        else:
-            status, out_name, reason = "reject", None, "raw_reject"
-    else:
-        bg = float(ubm.score(voiced))
-        name, score = max(((n, float(g.score(voiced)) - bg) for n, g in models.items()), key=lambda t: t[1])
-        if score >= thr:
-            status, out_name, reason = "accept", name, "llr_accept"
-        elif score >= thr - amb:
-            status, out_name, reason = "abstain", None, "borderline"
-        elif short:
-            status, out_name, reason = "abstain", None, "short_low"
-        else:
-            status, out_name, reason = "reject", None, "llr_reject"
+    res = speaker_id_mod.identify_speaker_result(wav_bytes, update_continuity=False)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return {
-        "status": status,
-        "name": out_name,
-        "score": round(float(score), 4),
-        "voiced_secs": round(secs, 3),
-        "reason": reason,
+        "status": res.status,
+        "name": res.name,
+        "score": round(float(res.score), 4) if res.score is not None else None,
+        "voiced_secs": round(float(res.voiced_secs), 3),
+        "reason": res.reason,
         "latency_ms": elapsed_ms,
     }
 
@@ -230,50 +195,99 @@ def bench_voice(
     wake_limit: int = 150,
     include_scores: bool = False,
 ) -> dict[str, Any]:
-    from core import speaker_id
+    from core import config, speaker_id
 
-    speaker_id.load_model(allow_background_retrain=False)
+    thr = float(getattr(config, "SPEAKER_COSINE_THRESHOLD", 0.45))
+    band = float(getattr(config, "SPEAKER_AMBIGUITY_BAND", 0.10))
+    margin_min = float(getattr(config, "SPEAKER_ID_MARGIN", 0.06))
+    model_name = speaker_id.active_model_name()
+
+    # Build a clean in-memory neural gallery from `voices_dir` without touching
+    # production MODEL_PATH so we can compute true leak-free LOO across WAVs AND
+    # score wake clips / impostors against the full gallery.
+    speaker_dirs = [
+        d for d in sorted(voices_dir.iterdir())
+        if d.is_dir() and not d.name.startswith(".") and d.name != "debug_faces"
+    ] if voices_dir.exists() else []
+
+    per_speaker_wavs: dict[str, list[tuple[pathlib.Path, list[np.ndarray], np.ndarray | None]]] = {}
+    for spk_dir in speaker_dirs:
+        wav_entries = []
+        for w in sorted(spk_dir.glob("*.wav")):
+            try:
+                if w.stat().st_size <= 44:
+                    continue
+                vpcm, secs = speaker_id._extract_voiced_pcm(w)
+                if secs < speaker_id._MIN_VOICED_SECS:
+                    continue
+                full_emb = speaker_id._embed_pcm(vpcm, model_name=model_name)
+                win_embs = [
+                    e for win in speaker_id._segment_voiced_windows(vpcm)
+                    if (e := speaker_id._embed_pcm(win, model_name=model_name)) is not None
+                ]
+                if win_embs:
+                    wav_entries.append((w, win_embs, full_emb))
+            except Exception:
+                continue
+        if wav_entries:
+            per_speaker_wavs[spk_dir.name] = wav_entries
+
+    full_gallery: dict[str, list[np.ndarray]] = {}
+    for name, entries in per_speaker_wavs.items():
+        all_embs = [e for _, embs, _ in entries for e in embs]
+        if len(all_embs) > speaker_id._MAX_TEMPLATES_PER_SPEAKER:
+            idxs = np.linspace(0, len(all_embs) - 1, speaker_id._MAX_TEMPLATES_PER_SPEAKER, dtype=int)
+            all_embs = [all_embs[int(i)] for i in idxs]
+        full_gallery[name] = all_embs
+
+    # Populate in-memory gallery for wake_clips / impostors scoring without writing disk.
+    with speaker_id._model_lock:
+        speaker_id._speaker_models = full_gallery
+        speaker_id._loaded_model_name = model_name
+
     report: dict[str, Any] = {
-        "backend": getattr(speaker_id, "BACKEND_NAME", "gmm_ubm"),
+        "backend": getattr(speaker_id, "BACKEND_NAME", "neural_onnx"),
+        "model": model_name,
         "feature_version": getattr(speaker_id, "FEATURE_VERSION", None),
-        "threshold": round(float(getattr(speaker_id, "_llr_threshold", 0.0)), 4),
-        "enrolled_speakers": sorted(getattr(speaker_id, "_speaker_models", {}).keys()),
+        "threshold": round(thr, 4),
+        "ambiguity_band": round(band, 4),
+        "margin": round(margin_min, 4),
+        "enrolled_speakers": sorted(full_gallery.keys()),
+        "templates_per_speaker": {k: len(v) for k, v in full_gallery.items()},
     }
 
-    # 1. Genuine clips by duration (note: in-sample against live model + LOO for GMM)
-    speaker_dirs = [d for d in sorted(voices_dir.iterdir()) if d.is_dir()] if voices_dir.exists() else []
+    # 1a. True Leave-One-WAV-Out on full enrollment WAVs
+    loo_scores: list[float] = []
+    for name, entries in per_speaker_wavs.items():
+        for i, (_w, _embs, full_emb) in enumerate(entries):
+            if full_emb is None:
+                continue
+            rest = [e for j, (_, embs, _) in enumerate(entries) if j != i for e in embs]
+            if not rest:
+                continue
+            loo_scores.append(speaker_id._score_profile(rest, full_emb))
+    report["genuine_loo_full"] = {
+        "scores": _summary(loo_scores),
+        "below_threshold": sum(1 for s in loo_scores if s < thr),
+    }
+
+    # 1b. True Leave-One-WAV-Out on sliced short durations (0.7s..3.0s)
     durations = [0.7, 1.0, 1.5, 2.0, 3.0]
     by_dur: dict[str, Any] = {}
     latencies: list[float] = []
 
-    # True leave-one-out on full enrollment WAVs (when GMM-UBM is active)
-    loo_scores: list[float] = []
-    if hasattr(speaker_id, "_map_adapt") and getattr(speaker_id, "_ubm", None) is not None:
-        ubm = speaker_id._ubm
-        for spk_dir in speaker_dirs:
-            wavs = sorted(spk_dir.glob("*.wav"))
-            feats = []
-            for w in wavs:
-                f = speaker_id._voiced_features(w)
-                if len(f) >= 20:
-                    feats.append(f)
-            for i in range(len(feats)):
-                rest = [f for j, f in enumerate(feats) if j != i]
-                if not rest:
-                    continue
-                g = speaker_id._map_adapt(ubm, np.vstack(rest))
-                loo_scores.append(float(g.score(feats[i]) - ubm.score(feats[i])))
-    report["genuine_loo_full"] = {
-        "scores": _summary(loo_scores),
-        "below_threshold": sum(1 for s in loo_scores if s < report["threshold"]),
-    }
-
     for dur in durations:
         accepts = rejects = abstains = wrong = 0
         scores: list[float] = []
-        for spk_dir in speaker_dirs:
-            expected = spk_dir.name
-            for w in sorted(spk_dir.glob("*.wav")):
+        for expected, entries in per_speaker_wavs.items():
+            for i, (w, _embs, _full_emb) in enumerate(entries):
+                rest_expected = [e for j, (_, embs, _) in enumerate(entries) if j != i for e in embs]
+                if not rest_expected:
+                    continue
+                loo_gallery = dict(full_gallery)
+                loo_gallery[expected] = rest_expected
+                with speaker_id._model_lock:
+                    speaker_id._speaker_models = loo_gallery
                 for seg_wav in _slice_wav_segments(w, dur, max_slices=3):
                     r = _score_voice_clip(speaker_id, seg_wav)
                     latencies.append(r["latency_ms"])
@@ -298,7 +312,11 @@ def bench_voice(
             "accept_rate": round(accepts / total, 4) if total else None,
             "scores": _summary(scores),
         }
-    report["genuine_sliced_in_sample"] = by_dur
+    report["genuine_sliced_loo"] = by_dur
+
+    # Restore full gallery for wake_clips / impostors / TTS sanity
+    with speaker_id._model_lock:
+        speaker_id._speaker_models = full_gallery
 
     # 2. Real far-field wake_clips/ telemetry
     if wake_clips_dir and wake_clips_dir.exists():
@@ -312,6 +330,8 @@ def bench_voice(
             scores, vsecs = [], []
             for p in sample:
                 try:
+                    if p.stat().st_size <= 44:
+                        continue
                     r = _score_voice_clip(speaker_id, p.read_bytes())
                 except Exception:
                     continue
@@ -336,6 +356,8 @@ def bench_voice(
         scores = []
         for p in imp_wavs:
             try:
+                if p.stat().st_size <= 44:
+                    continue
                 r = _score_voice_clip(speaker_id, p.read_bytes())
             except Exception:
                 continue
@@ -359,14 +381,14 @@ def bench_voice(
             report["genuine_loo_full"]["raw_scores"] = [round(s, 4) for s in loo_scores]
 
     # 4. Built-in synthetic TTS / SFX non-owner sanity check (explicitly NOT real human impostors)
-    synth_pool = []
-    if hasattr(speaker_id, "_background_files"):
-        synth_pool = speaker_id._background_files()[:80]
+    synth_pool = _builtin_tts_sfx_files(limit=80)
     if synth_pool:
         counts = {"accept": 0, "abstain": 0, "reject": 0}
         scores = []
         for p in synth_pool:
             try:
+                if p.stat().st_size <= 44:
+                    continue
                 r = _score_voice_clip(speaker_id, p.read_bytes())
             except Exception:
                 continue

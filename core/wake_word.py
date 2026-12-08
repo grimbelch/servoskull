@@ -1,8 +1,11 @@
 from __future__ import annotations
+import io
+import os
 import queue
 import subprocess
 import threading
 import time
+import wave
 from collections import deque
 import pathlib
 import re
@@ -32,7 +35,63 @@ _model = None
 _model_lock = threading.Lock()
 
 
-import os
+# Final ~1.04 s (13 x 80 ms chunks) of the most recent clean idle wake trigger,
+# offered once to speaker_id as short-command assist (single-consume and TTL-bounded
+# so barge-ins, follow-up turns, or web wakes never reuse stale audio).
+_WAKE_ASSIST_CHUNKS = 13
+_WAKE_ASSIST_TTL_SECS = 15.0
+_wake_audio_lock = threading.Lock()
+_last_wake_audio: tuple[float, bytes] | None = None
+
+
+def _pcm_int16_to_wav(samples: np.ndarray, sample_rate: int = TARGET_RATE) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(np.asarray(samples, dtype=np.int16).tobytes())
+    return buf.getvalue()
+
+
+def _store_wake_audio(chunks) -> None:
+    global _last_wake_audio
+    try:
+        items = list(chunks)
+        if not items:
+            return
+        tail = items[-_WAKE_ASSIST_CHUNKS:]
+        clip = np.concatenate(tail).astype(np.int16, copy=False)
+        wav_bytes = _pcm_int16_to_wav(clip, TARGET_RATE)
+        with _wake_audio_lock:
+            _last_wake_audio = (time.monotonic(), wav_bytes)
+    except Exception as e:
+        print(f"[ww] could not stage wake assist audio: {e}")
+
+
+def clear_last_wake_audio() -> None:
+    """Discard any staged idle wake-tail audio (e.g. on barge-in or web wake)."""
+    global _last_wake_audio
+    with _wake_audio_lock:
+        _last_wake_audio = None
+
+
+def pop_last_wake_audio(max_age_secs: float = _WAKE_ASSIST_TTL_SECS) -> bytes | None:
+    """Return and consume the staged ~1 s wake tail from the most recent clean idle wake.
+
+    Strictly single-consume and TTL-bounded so stale or cross-turn audio is never reused.
+    """
+    global _last_wake_audio
+    with _wake_audio_lock:
+        entry = _last_wake_audio
+        _last_wake_audio = None
+    if entry is None:
+        return None
+    captured_at, wav_bytes = entry
+    if max_age_secs > 0 and (time.monotonic() - captured_at) > max_age_secs:
+        return None
+    return wav_bytes
+
 
 def _get_model() -> Model:
     global _model
@@ -271,6 +330,10 @@ def wait_for_wake_word(on_detected=None, cancel=None, threshold=None) -> bool:
                     print(f"[ww] rms={rms:.0f} score={score:.3f} (need >={thr:.2f})")
                 if score >= thr:
                     print(f"[skull] Wake word detected! (score={score:.3f} >= {thr:.2f}, {mode})")
+                    if mode == "idle":
+                        _store_wake_audio(_recent)
+                    else:
+                        clear_last_wake_audio()
                     if getattr(_cfg, "WAKE_CAPTURE", False):
                         _save_trigger_clip(_recent, score, mode, fired=True)
 

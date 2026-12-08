@@ -306,8 +306,8 @@ def remove_history_by_speaker(name: str, personality: Optional[str] = None) -> i
     """Remove conversation exchanges attributed to `[name]: ...` (user + paired assistant reply).
 
     Deletes each matched user turn along with any immediately following assistant
-    row(s) of the same personality, and strips any orphaned leading assistant row,
-    preserving strict user/assistant role alternation required by the Messages API.
+    row(s) of the same personality, preserving role alternation without touching
+    unrelated personalities or pre-existing leading assistant rows.
     Returns the number of deleted rows.
     """
     clean = (name or "").strip()
@@ -330,29 +330,16 @@ def remove_history_by_speaker(name: str, personality: Optional[str] = None) -> i
                 (p,),
             ).fetchall()
             skip_following_assistant = False
-            matched_any_in_p = False
-            kept_roles: list[tuple[int, str]] = []
             for r in rows:
                 role = r["role"]
                 content = (r["content"] or "").strip().lower()
                 if role == "user" and content.startswith(prefix):
                     to_delete.append(r["id"])
                     skip_following_assistant = True
-                    matched_any_in_p = True
                 elif role == "assistant" and skip_following_assistant:
                     to_delete.append(r["id"])
                 else:
                     skip_following_assistant = False
-                    kept_roles.append((r["id"], role))
-            # Only strip an orphaned leading assistant row if we actually removed
-            # a turn from this personality — never touch unrelated personalities or
-            # return false-positive deletions when the name had zero history rows.
-            if matched_any_in_p:
-                for rid, role in kept_roles:
-                    if role == "assistant":
-                        to_delete.append(rid)
-                    else:
-                        break
         if not to_delete:
             return 0
         placeholders = ",".join("?" for _ in to_delete)

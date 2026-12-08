@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-sid = pytest.importorskip("core.speaker_id")  # needs scikit-learn (run on the Pi)
+sid = pytest.importorskip("core.speaker_id")
 
 
 @pytest.fixture(autouse=True)
@@ -22,14 +22,14 @@ def _isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(sid, "_LAST_SPEAKER_PATH", tmp_path / "last_speaker.json")
     monkeypatch.setattr(sid, "_last_confident", None)
     monkeypatch.setattr(sid, "_last_confident_loaded", False)
-    monkeypatch.setattr(sid, "_speaker_models", {"Sean": object()})
+    monkeypatch.setattr(sid, "_speaker_models", {"Sean": [object()]})
     yield
 
 
 def test_the_band_that_may_confirm_but_not_disprove_sits_below_the_dependable_one():
-    assert sid._MIN_SPEECH_FRAMES < sid._SHORT_SPEECH_FRAMES
-    assert sid._MIN_SPEECH_FRAMES == 50   # 0.5 s: judged, but only ever confirming
-    assert sid._SHORT_SPEECH_FRAMES == 70  # 0.7 s: scores are dependable from here
+    assert sid._MIN_VOICED_SECS < sid._DEPENDABLE_VOICED_SECS
+    assert sid._MIN_VOICED_SECS == 0.5         # 0.5 s: judged, but only ever confirming
+    assert sid._DEPENDABLE_VOICED_SECS == 1.5  # 1.5 s: scores are dependable from here
 
 
 def test_an_identification_is_written_where_a_restart_will_find_it():

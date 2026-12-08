@@ -348,7 +348,7 @@ def set_speech_active(active: bool) -> None:
         _speech_activation_active = bool(active)
 
 
-# Identification needs half a second of voiced speech (speaker_id._MIN_SPEECH_FRAMES).
+# Identification needs at least 0.5 s of voiced speech (speaker_id._MIN_VOICED_SECS).
 # A barged-in command rarely has it: the summons eats the front of the utterance, so
 # "Servitor, stand down" reaches the recogniser as a fragment. Rather than let the
 # owner become "Unknown voice" mid-conversation, reuse who was just identified.
@@ -1632,7 +1632,12 @@ def _h_voice_registration(intent, turn: _Turn) -> bool:
     # from the authenticated web remote).
     raw_name = intent.args["name"] or config.owner_name()
     if not raw_name:
-        _say(turn, "Please tell me what name you want me to register your voice under.")
+        _say(
+            turn,
+            "Tell me who I'm learning! Say 'register my voice as' followed by your name."
+            if _is_dog()
+            else "State the identity to imprint. Say 'register my voice as' followed by the name.",
+        )
         return True
     name = config.canonical_identity_name(raw_name)
     if not name:
@@ -2016,7 +2021,9 @@ def main():
             run_brain = False
             from_web = False
             speaker_rejected = False
+            _turn_wake_wav = None
             if web_item:
+                wake_word.clear_last_wake_audio()
                 if len(web_item) == 3:
                     user_text, speaker_name, from_web = web_item
                 else:
@@ -2036,6 +2043,7 @@ def main():
             if not run_brain:
                 if skip_wake_word:
                     skip_wake_word = False
+                    wake_word.clear_last_wake_audio()
                     on_wake()
                     if skip_ack:
                         is_answering_question = True
@@ -2158,6 +2166,7 @@ def main():
                     if not run_brain:
                         _barge_wav = None
                         speaker_name = None
+                        _turn_wake_wav = wake_word.pop_last_wake_audio()
 
             if not run_brain:
                 # ── 2. Play wake ack, then record ────────────────────────────────────────
@@ -2251,7 +2260,29 @@ def main():
 
                 pcm, pcm_rate = _rec_pcm[0]
                 max_rms = audio.max_window_rms(pcm, pcm_rate) if pcm else 0.0
-                if not pcm or max_rms < config.SILENCE_THRESHOLD:
+                _has_speech = bool(pcm) and max_rms >= config.SILENCE_THRESHOLD
+                if (
+                    not _has_speech
+                    and pcm
+                    and config.VAD_ENABLED
+                    and max_rms >= config.SILENCE_THRESHOLD * config.FALSE_WAKE_RMS_RATIO
+                ):
+                    try:
+                        import numpy as _np
+                        _pcm16k_bytes, _ = audio.to_speech_rate(pcm, pcm_rate)
+                        _, _vad_secs = vad.extract_speech_pcm(
+                            _np.frombuffer(_pcm16k_bytes, dtype=_np.int16),
+                            threshold=config.VAD_THRESHOLD,
+                        )
+                        if _vad_secs >= 0.45:
+                            _has_speech = True
+                            print(
+                                f"[skull] Quiet speech rescued by Silero VAD "
+                                f"({_vad_secs:.2f}s, peak RMS {max_rms:.1f})"
+                            )
+                    except Exception as e:
+                        print(f"[skull] Quiet-speech VAD check error: {e}")
+                if not _has_speech:
                     print(f"[skull] No speech detected (peak RMS {max_rms:.1f} < threshold {config.SILENCE_THRESHOLD}) — acknowledging silence.")
                     if _stt_stream is not None:
                         _stt_stream.abort()
@@ -2274,6 +2305,7 @@ def main():
                 global _barge_in_at
                 if time.time() - _barge_in_at < _BARGE_IN_RECENT_SECS:
                     _barge_in_at = 0.0
+                    _turn_wake_wav = None
                     # Only trim leading echo residue on the no-ack path where recording
                     # started immediately after interrupted playback; when an ack phrase
                     # already played blocking to completion, playback was already silent.
@@ -2287,7 +2319,9 @@ def main():
                 def _identify_speaker():
                     try:
                         from core import speaker_id
-                        _spk_result[0] = speaker_id.identify_speaker_result(_spk_wav)
+                        _spk_result[0] = speaker_id.identify_speaker_result(
+                            _spk_wav, wake_wav=_turn_wake_wav
+                        )
                     except Exception as e:
                         print(f"[skull] Speaker identification error: {e}")
 

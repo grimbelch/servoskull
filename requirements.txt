@@ -36,7 +36,8 @@ audioop-lts>=0.2.2; python_version >= '3.13'
 # ── Vision, display, speaker ID ──────────────────────────────────────────────────
 opencv-python>=4.8.0
 Pillow>=10.0.0
-scikit-learn>=1.3            # speaker_id GMM voice profiles
+kaldi-native-fbank>=1.22     # neural speaker_id 80-mel Kaldi fbank features (shared onnxruntime)
+scikit-learn>=1.3            # runtime dependency of openwakeword (--no-deps on Linux)
 spidev>=3.5; sys_platform == 'linux'   # GC9A01 round display over SPI
 # RGBW eye LEDs, clocked out by the Pi 5's RP1 PIO block (core/eyes.py). The writer
 # alone: never adafruit-blinka or adafruit-circuitpython-pixelbuf, which pull in

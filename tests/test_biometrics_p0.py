@@ -65,6 +65,8 @@ def test_canonical_identity_name_and_owner_matching(tmp_path, monkeypatch):
     assert config.canonical_identity_name("alex", search_dirs=[faces, voices]) == "Alex"
     assert config.canonical_identity_name("McLeod", search_dirs=[faces, voices]) == "McLeod"
     assert config.canonical_identity_name("../etc", search_dirs=[faces, voices]) is None
+    assert config.canonical_identity_name("Unknown", search_dirs=[faces, voices]) is None
+    assert config.canonical_identity_name("user", search_dirs=[faces, voices]) is None
 
     # Owner matching accepts full name, first name, and aliases; rejects guests
     assert config.is_owner_name("Sean Speer") is True
@@ -250,33 +252,35 @@ def test_camera_vision_prompt_distinguishes_owner_vs_guest(monkeypatch):
 
 def test_speaker_id_3_state_and_readonly_web_isolation(tmp_path, monkeypatch):
     sid = pytest.importorskip("core.speaker_id")
+    from core import config
 
     monkeypatch.setattr(sid, "_LAST_SPEAKER_PATH", tmp_path / "last_speaker.json")
     monkeypatch.setattr(sid, "_last_confident", None)
     monkeypatch.setattr(sid, "_last_confident_loaded", True)
+    monkeypatch.setattr(sid, "_loaded_model_name", None)
+    monkeypatch.setattr(config, "SPEAKER_COSINE_THRESHOLD", 0.45)
+    monkeypatch.setattr(config, "SPEAKER_AMBIGUITY_BAND", 0.10)
 
-    class _FakeGMM:
-        def __init__(self, val: float):
-            self.val = val
-        def score(self, _x):
-            return self.val
+    sean_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    monkeypatch.setattr(sid, "_speaker_models", {"Sean": [sean_vec, sean_vec, sean_vec]})
+    monkeypatch.setattr(sid, "_extract_voiced_pcm", lambda _w: (np.ones(16000 * 2, dtype=np.float32), 2.0))
 
-    monkeypatch.setattr(sid, "_ubm", _FakeGMM(0.0))
-    monkeypatch.setattr(sid, "_llr_threshold", 1.0)
-    monkeypatch.setattr(sid, "_speaker_models", {"Sean": _FakeGMM(1.5)})
+    probe = [np.array([1.0, 0.0, 0.0], dtype=np.float32)]
+    monkeypatch.setattr(sid, "_embed_pcm", lambda _pcm, **_kw: probe[0])
 
     long_wav = _make_sine_wav(secs=1.5)
     r_ok = sid.identify_speaker_result(long_wav, update_continuity=True)
     assert r_ok.status == "accept" and r_ok.name == "Sean"
     assert sid._last_confident is not None
 
-    # Borderline score abstains and carries recent speaker
-    monkeypatch.setattr(sid, "_speaker_models", {"Sean": _FakeGMM(0.85)})
+    # Borderline score (0.40 in [0.35, 0.45)) abstains and carries recent speaker
+    v_border = np.array([0.40, float(np.sqrt(1.0 - 0.40 ** 2)), 0.0], dtype=np.float32)
+    probe[0] = v_border
     r_amb = sid.identify_speaker_result(long_wav, update_continuity=True)
     assert r_amb.status == "abstain" and r_amb.name == "Sean" and r_amb.carried is True
 
     # Read-only reject (web upload) returns reject WITHOUT evicting local continuity
-    monkeypatch.setattr(sid, "_speaker_models", {"Sean": _FakeGMM(-1.0)})
+    probe[0] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
     r_web = sid.identify_speaker_result(long_wav, update_continuity=False)
     assert r_web.status == "reject" and r_web.name is None
     assert sid._last_confident[0] == "Sean"
@@ -292,20 +296,23 @@ def test_speaker_id_last_profile_purge_clears_model_and_cache(tmp_path, monkeypa
 
     voices_dir = tmp_path / "voices"
     voices_dir.mkdir()
-    model_path = voices_dir / "speaker_model.pkl"
+    model_path = voices_dir / "speaker_embeddings.npz"
     model_path.write_bytes(b"stale")
+    legacy_pkl = voices_dir / "speaker_model.pkl"
+    legacy_pkl.write_bytes(b"stale-legacy")
     last_path = tmp_path / "last_speaker.json"
     last_path.write_text(json.dumps({"name": "Sean", "at": time.time()}))
 
     monkeypatch.setattr(sid, "VOICES_DIR", voices_dir)
     monkeypatch.setattr(sid, "MODEL_PATH", model_path)
     monkeypatch.setattr(sid, "_LAST_SPEAKER_PATH", last_path)
-    monkeypatch.setattr(sid, "_speaker_models", {"Sean": object()})
+    monkeypatch.setattr(sid, "_speaker_models", {"Sean": [np.ones(4, dtype=np.float32)]})
     monkeypatch.setattr(sid, "_last_confident", ("Sean", time.time()))
 
     msg = sid.train_speaker_model()
     assert "cleared" in msg.lower()
     assert not model_path.exists()
+    assert not legacy_pkl.exists()
     assert not last_path.exists()
     assert sid._speaker_models == {}
     assert sid._last_confident is None
@@ -326,6 +333,7 @@ def test_speaker_id_jax_prompts_have_no_40k_jargon(monkeypatch):
 
 def test_purge_clears_carried_speaker_via_callback_and_dunder_main(tmp_path, monkeypatch):
     """Verify B1: _execute_purge_identity clears main._last_identified even under `python -m core.main`."""
+    pytest.importorskip("cv2")
     from core import brain, db, face_rec, speaker_id
 
     faces_dir = tmp_path / "faces"
@@ -339,7 +347,7 @@ def test_purge_clears_carried_speaker_via_callback_and_dunder_main(tmp_path, mon
     monkeypatch.setattr(face_rec, "MODEL_PATH", faces_dir / "face_model.pkl")
     monkeypatch.setattr(face_rec, "_embeddings_db", {})
     monkeypatch.setattr(speaker_id, "VOICES_DIR", voices_dir)
-    monkeypatch.setattr(speaker_id, "MODEL_PATH", voices_dir / "speaker_model.pkl")
+    monkeypatch.setattr(speaker_id, "MODEL_PATH", voices_dir / "speaker_embeddings.npz")
     monkeypatch.setattr(speaker_id, "_LAST_SPEAKER_PATH", tmp_path / "last_speaker.json")
     monkeypatch.setattr(speaker_id, "_speaker_models", {})
     monkeypatch.setattr(db, "_DB_PATH", tmp_path / "state.db")
@@ -437,6 +445,7 @@ def test_main_eye_code_retry_confirm_and_expired_fallthrough(monkeypatch):
 
 
 def test_brain_overwrite_gate_blocks_unauthenticated_voice_allows_web(monkeypatch):
+    pytest.importorskip("cv2")
     from core import brain, camera, face_rec
 
     gated: list[str] = []
@@ -537,6 +546,12 @@ def test_db_purge_unknown_name_does_not_delete_leading_assistant_rows(tmp_path, 
     assert db.remove_history_by_speaker("Alix") == 0
     assert len(db.get_history(personality="omega7")) == 3
     assert len(db.get_history(personality="jax")) == 2
+
+    # Purging another speaker also preserves pre-existing leading assistant rows
+    db.append_history("user", "[Alex]: Hi there.", personality="omega7")
+    db.append_history("assistant", "Hello Alex.", personality="omega7")
+    assert db.remove_history_by_speaker("Alex") == 2
+    assert len(db.get_history(personality="omega7")) == 3
 
 
 # ── 7. Wake-word int16 clipping & factory reset ──────────────────────────────
