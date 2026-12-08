@@ -283,6 +283,37 @@ def align_face(img, face_row: np.ndarray) -> np.ndarray | None:
         return None
 
 
+def estimate_yaw_ratio(face_row: np.ndarray) -> float:
+    """Estimate signed horizontal head yaw from YuNet 5-point landmarks, invariant to roll.
+
+    Projects `(nose - eye_midpoint)` onto the unit vector from right eye to left eye
+    and divides by inter-ocular distance. ~0.0 is frontal; negative/positive indicate
+    left/right head turn; >0.55 is an extreme near-profile angle.
+    """
+    row = np.asarray(face_row, dtype=np.float32).ravel()
+    if row.size < 10:
+        return 0.0
+    right_eye = row[4:6]
+    left_eye = row[6:8]
+    nose = row[8:10]
+    eye_vec = left_eye - right_eye
+    iod = float(np.linalg.norm(eye_vec))
+    if iod <= 1e-6:
+        return 0.0
+    unit_eye = eye_vec / iod
+    eye_mid = 0.5 * (right_eye + left_eye)
+    return float(np.dot(nose - eye_mid, unit_eye) / iod)
+
+
+def pose_bucket(yaw_ratio: float) -> str:
+    """Categorize signed yaw ratio into 'left', 'center', or 'right' for multi-pose enrollment."""
+    if yaw_ratio <= -0.10:
+        return "left"
+    if yaw_ratio >= 0.10:
+        return "right"
+    return "center"
+
+
 def assess_face_quality(
     img,
     face_row: np.ndarray,
@@ -291,17 +322,33 @@ def assess_face_quality(
     min_sharpness: float = 20.0,
     min_brightness: float = 25.0,
     max_brightness: float = 240.0,
+    max_abs_yaw: float = 0.55,
 ) -> tuple[bool, dict]:
-    """Lightweight heuristic quality gate (IOD, YuNet score, sharpness, brightness)."""
+    """Heuristic quality & pose gate (IOD, YuNet score, sharpness, brightness, yaw asymmetry)."""
     row = np.asarray(face_row, dtype=np.float32).ravel()
     iod = float(np.hypot(row[6] - row[4], row[7] - row[5])) if row.size >= 8 else 0.0
     det_score = float(row[14]) if row.size >= 15 else 0.0
+    yaw_ratio = estimate_yaw_ratio(row)
+    bucket = pose_bucket(yaw_ratio)
     aligned = align_face(img, row)
     if aligned is None:
-        return False, {"reason": "align_failed", "iod": round(iod, 1), "det_score": round(det_score, 3)}
+        return False, {
+            "reason": "align_failed",
+            "iod": round(iod, 1),
+            "det_score": round(det_score, 3),
+            "yaw_ratio": round(yaw_ratio, 3),
+            "pose_bucket": bucket,
+            "quality_score": 0.0,
+        }
     gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     brightness = float(np.mean(gray))
+    quality_score = float(
+        min(sharpness, 250.0)
+        * max(0.1, det_score)
+        * min(max(iod, 1.0) / 32.0, 2.0)
+        * max(0.2, 1.0 - min(0.8, abs(yaw_ratio)))
+    )
 
     reason = "ok"
     if iod < min_iod:
@@ -312,6 +359,8 @@ def assess_face_quality(
         reason = "too_dark"
     elif brightness > max_brightness:
         reason = "overexposed"
+    elif abs(yaw_ratio) > max_abs_yaw:
+        reason = "extreme_pose"
 
     metrics = {
         "reason": reason,
@@ -319,6 +368,9 @@ def assess_face_quality(
         "sharpness": round(sharpness, 1),
         "brightness": round(brightness, 1),
         "det_score": round(det_score, 3),
+        "yaw_ratio": round(yaw_ratio, 3),
+        "pose_bucket": bucket,
+        "quality_score": round(quality_score, 2),
     }
     return reason == "ok", metrics
 
@@ -718,36 +770,53 @@ def _match_embedding(
     )
 
 
-def recognize_all(frame, score_threshold: float = 0.6) -> tuple[list[FaceMatch], bool]:
-    """Detect and match all visible faces in BGR `frame`.
-
-    Returns `(matches, face_found)` using a single YuNet pass.
-    """
-    with _db_lock:
-        db_snapshot = {k: list(v) for k, v in _embeddings_db.items()}
-    if not db_snapshot and MODEL_PATH.exists():
-        if load_model():
-            with _db_lock:
-                db_snapshot = {k: list(v) for k, v in _embeddings_db.items()}
-
-    faces = detect_faces(frame, score_threshold=score_threshold)
+def _recognize_faces(
+    frame,
+    faces: list[np.ndarray],
+) -> tuple[list[FaceMatch], bool]:
+    """Match a pre-detected list of YuNet face rows in `frame` against the gallery."""
     if not faces:
         return [], False
 
+    want_embedder = "sface" if _onnx_fallback_warned else active_embedder_name()
+    with _db_lock:
+        db_snapshot = {k: list(v) for k, v in _embeddings_db.items()}
+        embedder_stale = _loaded_embedder is not None and _loaded_embedder != want_embedder
+    if (not db_snapshot or embedder_stale) and MODEL_PATH.exists():
+        if load_model():
+            with _db_lock:
+                db_snapshot = {k: list(v) for k, v in _embeddings_db.items()}
+        elif embedder_stale:
+            db_snapshot = {}
+
+    min_iod = float(getattr(config, "FACE_RECOG_MIN_IOD", 18.0))
     if not db_snapshot:
-        matches = [
-            FaceMatch(None, -1.0, None, None, None, _bbox_from_row(frame, f), float(f[14]), False, "no_profiles", active_embedder_name())
-            for f in faces
-        ]
-        return matches, True
+        matches = []
+        for f in faces:
+            iod = float(np.hypot(f[6] - f[4], f[7] - f[5])) if len(f) >= 8 else 0.0
+            reason = f"face_too_small(iod={iod:.1f}<{min_iod:.0f})" if (min_iod > 0 and iod < min_iod) else "no_profiles"
+            matches.append(
+                FaceMatch(None, -1.0, None, None, None, _bbox_from_row(frame, f), float(f[14]), False, reason, want_embedder)
+            )
+        has_real_face = any(not m.reason.startswith("face_too_small") for m in matches)
+        return matches, has_real_face
 
     results: list[FaceMatch] = []
     for row in faces:
         bbox = _bbox_from_row(frame, row)
-        det_score = float(row[14])
+        det_score = float(row[14]) if len(row) >= 15 else 0.0
+        iod = float(np.hypot(row[6] - row[4], row[7] - row[5])) if len(row) >= 8 else 0.0
+        if min_iod > 0 and iod < min_iod:
+            results.append(
+                FaceMatch(
+                    None, -1.0, None, None, None, bbox, det_score, False,
+                    f"face_too_small(iod={iod:.1f}<{min_iod:.0f})", want_embedder,
+                )
+            )
+            continue
         aligned = align_face(frame, row)
         if aligned is None:
-            results.append(FaceMatch(None, -1.0, None, None, None, bbox, det_score, False, "align_failed", active_embedder_name()))
+            results.append(FaceMatch(None, -1.0, None, None, None, bbox, det_score, False, "align_failed", want_embedder))
             continue
         emb, used_emb = _get_embedding(aligned)
         if emb is None:
@@ -760,7 +829,64 @@ def recognize_all(frame, score_threshold: float = 0.6) -> tuple[list[FaceMatch],
         else:
             print(f"[face_rec] No match: {m.reason} (det={m.det_score:.2f}, {m.embedder})")
         results.append(m)
-    return results, True
+    # Exclude tiny distant background faces (e.g. posters/TV) from triggering visitor greetings.
+    has_real_face = any(not m.reason.startswith("face_too_small") for m in results)
+    return results, has_real_face
+
+
+def recognize_all(frame, score_threshold: float = 0.6) -> tuple[list[FaceMatch], bool]:
+    """Detect and match all visible faces in BGR `frame`.
+
+    Returns `(matches, face_found)` using a single YuNet pass.
+    """
+    faces = detect_faces(frame, score_threshold=score_threshold)
+    return _recognize_faces(frame, faces)
+
+
+def recognize_best_of_frames(
+    frames: list[np.ndarray],
+    *,
+    score_threshold: float = 0.6,
+    prefetched_faces: dict[int, list[np.ndarray]] | None = None,
+) -> tuple[np.ndarray | None, list[FaceMatch], bool]:
+    """Select the sharpest/best-posed face frame from spaced captures and match all visible faces.
+
+    Avoids redundant embedder passes on blurry frames by ranking frames via fast
+    quality scoring first; if the sharpest frame yields no accepted match, tries
+    the runner-up sharp frame once to survive blinks or brief motion blur.
+    """
+    valid = [(idx, f) for idx, f in enumerate(frames) if f is not None and getattr(f, "size", 0) > 0]
+    if not valid:
+        return None, [], False
+
+    candidates: list[tuple[float, int, np.ndarray, list[np.ndarray]]] = []
+    for idx, frame in valid:
+        if prefetched_faces is not None and idx in prefetched_faces:
+            faces = prefetched_faces[idx]
+        else:
+            faces = detect_faces(frame, score_threshold=score_threshold)
+        if not faces:
+            continue
+        # Rank by largest face's composite quality (sharpness x det_score x iod x frontalness).
+        _, metrics = assess_face_quality(frame, faces[0], min_iod=0.0, min_sharpness=0.0)
+        q = float(metrics.get("quality_score", 0.0))
+        candidates.append((q, idx, frame, faces))
+
+    if not candidates:
+        return valid[0][1], [], False
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _best_q, _best_idx, best_frame, best_faces = candidates[0]
+    best_matches, best_found = _recognize_faces(best_frame, best_faces)
+    if any(m.accepted for m in best_matches) or len(candidates) == 1:
+        return best_frame, best_matches, best_found
+
+    # Runner-up fallback if the sharpest frame missed (e.g. mid-blink or transient motion).
+    _alt_q, _alt_idx, alt_frame, alt_faces = candidates[1]
+    alt_matches, alt_found = _recognize_faces(alt_frame, alt_faces)
+    if any(m.accepted for m in alt_matches):
+        return alt_frame, alt_matches, alt_found
+    return best_frame, best_matches, (best_found or alt_found)
 
 
 def recognize_detailed(frame, score_threshold: float = 0.6) -> tuple[FaceMatch | None, bool]:

@@ -523,6 +523,20 @@ CAMERA_ROTATION = int(os.getenv("CAMERA_ROTATION", "270"))  # 0, 90, 180, 270 (d
 # Fine tilt correction applied after CAMERA_ROTATION, in degrees counter-clockwise
 # (OpenCV convention; use a negative value to rotate clockwise). 0 = no correction.
 CAMERA_FINE_ROTATION = float(os.getenv("CAMERA_FINE_ROTATION", "0"))
+# Sensor capture resolution (1280x720 on IMX708 uses the full-FoV 2304x1296 2x2 binned
+# mode, avoiding libcamera's 1.5x cropped 1536x864 mode for ~2x horizontal / ~1.5x
+# vertical field of view at ~17.5 px/deg portrait pixel density).
+CAMERA_CAPTURE_WIDTH = int(_cfg("CAMERA_CAPTURE_WIDTH", "1280"))
+CAMERA_CAPTURE_HEIGHT = int(_cfg("CAMERA_CAPTURE_HEIGHT", "720"))
+# Max edge (px) when downscaling upright JPEGs for Claude Vision & Web Remote streaming.
+CAMERA_VISION_MAX_DIM = int(_cfg("CAMERA_VISION_MAX_DIM", "640"))
+# Exposure/frame-duration upper cap in microseconds (40000 us = 25 fps floor) to prevent
+# motion smear in dim rooms without disabling auto-exposure.
+CAMERA_MAX_FRAME_DURATION_US = int(_cfg("CAMERA_MAX_FRAME_DURATION_US", "40000"))
+# Max seconds to wait for libcamera AeState=Converged after waking a stopped sensor.
+CAMERA_AE_WARMUP_SECS = float(_cfg("CAMERA_AE_WARMUP_SECS", "1.0"))
+# Minimum interval (s) between automatic face-targeted AF cycles during recognition.
+CAMERA_AF_COOLDOWN_SECS = float(_cfg("CAMERA_AF_COOLDOWN_SECS", "30.0"))
 
 # ── Proximity trigger — VL53L1X time-of-flight sensor (I2C, optional) ─────────────
 # When present, the camera fires vision on genuine physical approach instead of
@@ -845,6 +859,10 @@ FACE_EMBEDDER_MODEL_PATH = _cfg("FACE_EMBEDDER_MODEL_PATH", "").strip()
 FACE_COSINE_THRESHOLD = float(_cfg("FACE_COSINE_THRESHOLD", "0.363"))
 # Minimum gap between top-1 and runner-up enrolled identities when >=2 profiles exist.
 FACE_ID_MARGIN = float(_cfg("FACE_ID_MARGIN", "0.06"))
+# Minimum inter-ocular distance (px) at 720p short-edge: 18 px (~3.2 m) for recognition,
+# 32 px (~1-1.8 m desk range) for enrollment (enrollment gate scales down on <720p webcams).
+FACE_RECOG_MIN_IOD = float(_cfg("FACE_RECOG_MIN_IOD", "18.0"))
+FACE_ENROLL_MIN_IOD = float(_cfg("FACE_ENROLL_MIN_IOD", "32.0"))
 
 
 # ── Persona (character = product data; owner profile = user data) ─────────────────
