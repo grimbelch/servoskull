@@ -9,7 +9,6 @@ import sys
 import threading
 from datetime import datetime
 from core import config
-from core.config import SYSTEM_PROMPT
 from core import search as _search
 from core import memory as _memory
 from core import reminders as _reminders
@@ -1681,17 +1680,21 @@ _BAD_IDENTITY_NAME = ("Invalid name: identity names may only contain letters, di
 
 
 def _tool_register_face(i):
-    name_val = config.identity_name(i.get("name", ""))
+    name_val = config.canonical_identity_name(i.get("name", ""))
     if not name_val:
         return _BAD_IDENTITY_NAME
-    from core import camera
+    from core import camera, face_rec
+    if face_rec.has_profile(name_val) and not _current_turn_from_web and _OVERWRITE_FACE_CB:
+        return _OVERWRITE_FACE_CB(name_val)
     return camera.register_face(name_val)
 
 def _tool_register_voice(i):
-    name_val = config.identity_name(i.get("name", ""))
+    name_val = config.canonical_identity_name(i.get("name", ""))
     if not name_val:
         return _BAD_IDENTITY_NAME
     from core import speaker_id
+    if speaker_id.has_profile(name_val) and not _current_turn_from_web and _OVERWRITE_VOICE_CB:
+        return _OVERWRITE_VOICE_CB(name_val)
     return speaker_id.register_voice(name_val)
 
 def _tool_play_idle_animation(i):
@@ -1703,11 +1706,11 @@ def _tool_play_idle_animation(i):
     return f"Initiating cogitator screensaver sequence ({anim_str}) for {dur} seconds."
 
 def _tool_purge_identity(i):
-    name_val = config.identity_name(i.get("name", ""))
+    name_val = config.canonical_identity_name(i.get("name", ""))
     if not name_val:
         return _BAD_IDENTITY_NAME
-    # Deleting someone's face, voice and memory records is irreversible, so like
-    # update/reboot/shutdown it only runs after the user confirms aloud.
+    # Deleting someone's face, voice and memory records is irreversible, so always
+    # require explicit physical eye-code confirmation before purging.
     if _PURGE_IDENTITY_CB:
         return _PURGE_IDENTITY_CB(name_val)
     return _execute_purge_identity(name_val)
@@ -2019,63 +2022,100 @@ def _execute_purge_identity(name: str) -> str:
 
     # Re-validated here (not only in the tool handler): this deletes directories
     # named after the caller's input, so it must never see "..", "" or a path.
-    name = config.identity_name(name)
+    name = config.canonical_identity_name(name)
     if not name:
         return _BAD_IDENTITY_NAME
 
     purged_parts = []
-    
-    # 1. Purge face recognition data
-    face_dir = face_rec.FACES_DIR / name
+    name_low = name.lower()
+
+    # 1. Purge face recognition data (case-insensitive sweep + leftover staging/backup dirs)
     face_purged = False
-    if face_dir.exists():
-        try:
-            shutil.rmtree(face_dir)
-            face_purged = True
-        except Exception as e:
-            print(f"[brain] Error deleting face dir for {name}: {e}")
-            
-    # Always retrain face_rec if we deleted to update model
-    if face_purged:
+    if face_rec.FACES_DIR.exists():
+        for entry in list(face_rec.FACES_DIR.iterdir()):
+            if not entry.is_dir():
+                continue
+            ename = entry.name.lower()
+            is_match = (
+                ename == name_low
+                or ename.startswith(f".staging_{name_low}_")
+                or ename.startswith(f".backup_{name_low}_")
+            )
+            if is_match:
+                try:
+                    shutil.rmtree(entry)
+                    if ename == name_low:
+                        face_purged = True
+                except Exception as e:
+                    print(f"[brain] Error deleting face dir for {entry.name}: {e}")
+
+    if face_purged or face_rec.has_profile(name):
         try:
             face_rec.train()
             purged_parts.append("visage (face) profile")
         except Exception as e:
             print(f"[brain] Error retraining face_rec: {e}")
-            
-    # 2. Purge voice recognition data
-    voice_dir = speaker_id.VOICES_DIR / name
-    voice_purged = False
-    if voice_dir.exists():
-        try:
-            shutil.rmtree(voice_dir)
-            voice_purged = True
-        except Exception as e:
-            print(f"[brain] Error deleting voice dir for {name}: {e}")
-            
-    # A purge must also drop the carried-over identification, or the next short
-    # command would be answered as the person whose profile just went away.
-    if voice_purged:
-        try:
-            speaker_id.forget_speaker(name)
-        except Exception as e:
-            print(f"[brain] Error clearing the last identified speaker: {e}")
 
-    # Always retrain speaker_id if we deleted to update model
-    if voice_purged:
+    # 2. Purge voice recognition data (case-insensitive sweep + leftover staging/backup dirs)
+    voice_purged = False
+    if speaker_id.VOICES_DIR.exists():
+        for entry in list(speaker_id.VOICES_DIR.iterdir()):
+            if not entry.is_dir():
+                continue
+            ename = entry.name.lower()
+            is_match = (
+                ename == name_low
+                or ename.startswith(f".staging_{name_low}_")
+                or ename.startswith(f".backup_{name_low}_")
+            )
+            if is_match:
+                try:
+                    shutil.rmtree(entry)
+                    if ename == name_low:
+                        voice_purged = True
+                except Exception as e:
+                    print(f"[brain] Error deleting voice dir for {entry.name}: {e}")
+
+    # A purge must drop BOTH carried-over layers (speaker_id disk cache AND main.py RAM cache).
+    # Note: when launched via `python -m core.main`, the running module is `__main__`,
+    # NOT `core.main`, so prefer the explicitly registered callback and check both module keys.
+    try:
+        speaker_id.forget_speaker(name)
+    except Exception as e:
+        print(f"[brain] Error clearing the last identified speaker: {e}")
+    try:
+        if _FORGET_CARRIED_SPEAKER_CB:
+            _FORGET_CARRIED_SPEAKER_CB(name)
+        else:
+            for mod_key in ("core.main", "__main__"):
+                _main_mod = sys.modules.get(mod_key)
+                if _main_mod and hasattr(_main_mod, "forget_carried_speaker"):
+                    _main_mod.forget_carried_speaker(name)
+    except Exception as e:
+        print(f"[brain] Error clearing main carried speaker: {e}")
+
+    if voice_purged or speaker_id.has_profile(name):
         try:
             speaker_id.train_speaker_model()
             purged_parts.append("vox (voice) profile")
         except Exception as e:
             print(f"[brain] Error retraining speaker_id: {e}")
-            
-    # 3. Purge memory facts
+
+    # 3. Purge word-boundary-matched memory facts and attributed conversation history
     try:
         facts_count = memory.purge_memory_of_name(name)
         if facts_count > 0:
             purged_parts.append(f"{facts_count} memory record(s)")
     except Exception as e:
         print(f"[brain] Error purging memory of {name}: {e}")
+
+    try:
+        hist_count = db.remove_history_by_speaker(name)
+        if hist_count > 0:
+            _load_history()
+            purged_parts.append(f"{hist_count} conversation turn(s)")
+    except Exception as e:
+        print(f"[brain] Error purging history of {name}: {e}")
         
     if not purged_parts:
         if config.get_personality_key() == "jax":
@@ -2093,12 +2133,34 @@ _REBOOT_CB = None
 _SHUTDOWN_CB = None
 _SWITCH_PERSONALITY_CB = None
 _PURGE_IDENTITY_CB = None
+_OVERWRITE_FACE_CB = None
+_OVERWRITE_VOICE_CB = None
+_FORGET_CARRIED_SPEAKER_CB = None
+_current_turn_from_web = False
 
 
 def register_purge_identity_cb(cb):
     """cb(name) -> str: ask the user to confirm the purge instead of running it now."""
     global _PURGE_IDENTITY_CB
     _PURGE_IDENTITY_CB = cb
+
+
+def register_overwrite_face_cb(cb):
+    """cb(name) -> str: require physical eye-code confirmation before overwriting a face profile."""
+    global _OVERWRITE_FACE_CB
+    _OVERWRITE_FACE_CB = cb
+
+
+def register_overwrite_voice_cb(cb):
+    """cb(name) -> str: require physical eye-code confirmation before overwriting a voice profile."""
+    global _OVERWRITE_VOICE_CB
+    _OVERWRITE_VOICE_CB = cb
+
+
+def register_forget_carried_speaker_cb(cb):
+    """cb(name) -> None: drop the main loop's in-memory carried speaker on purge."""
+    global _FORGET_CARRIED_SPEAKER_CB
+    _FORGET_CARRIED_SPEAKER_CB = cb
 
 
 def register_reload_cb(cb):
@@ -2180,7 +2242,7 @@ _STREAM_BLOCKING_TOOLS = {"play_idle_animation", "play_ambient_hymn", "switch_pe
 
 
 def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
-            on_text=None) -> tuple[str, list[tuple]]:
+            on_text=None, *, from_web: bool = False) -> tuple[str, list[tuple]]:
     """Return (spoken_text, spotify_commands).
 
     on_tool_use: optional callback invoked with the list of slow tool names
@@ -2192,6 +2254,16 @@ def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
     layer strips them). Not called for hymn requests or after a tool that
     replaces the spoken reply has run.
     """
+    global _current_turn_from_web
+    _current_turn_from_web = bool(from_web)
+    try:
+        return _respond_impl(user_text, speaker_name=speaker_name, on_tool_use=on_tool_use, on_text=on_text)
+    finally:
+        _current_turn_from_web = False
+
+
+def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=None,
+                  on_text=None) -> tuple[str, list[tuple]]:
     global _last_turn_tools
     m_intent = _mood_intent(user_text)
     if m_intent and m_intent != _mood.get():
@@ -2207,13 +2279,19 @@ def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
     # stored history are cached prefixes. Everything volatile — the clock, speaker, facts,
     # mood — goes in system_suffix, which the LLM layer sends with the new user turn so it
     # never invalidates the cached history.
-    system = SYSTEM_PROMPT
+    system = config.SYSTEM_PROMPT
     active_game = get_current_game()
     game_ctx = f"\n\nCURRENT ACTIVE TABLETOP GAME: {active_game}. Please default all dice rolling requests to this game unless the user specifies otherwise."
     
     speaker_ctx = ""
-    if speaker_name:
-        speaker_ctx = f"\n\nCURRENT SPEAKER: {speaker_name}."
+    is_owner = config.is_owner_name(speaker_name)
+    if speaker_name and is_owner:
+        speaker_ctx = f"\n\nCURRENT SPEAKER: {speaker_name} (primary owner)."
+    elif speaker_name:
+        speaker_ctx = (
+            f"\n\nCURRENT SPEAKER: {speaker_name} (registered guest/household member, NOT the primary owner). "
+            f"Address them naturally by their name '{speaker_name}', not by the owner's personal honorific."
+        )
     else:
         speaker_ctx = (
             "\n\nCURRENT SPEAKER: Unknown/Unregistered.\n"
@@ -2221,11 +2299,9 @@ def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
             "profile, which happens often to people who are in fact enrolled — a short command, a "
             "noisy room, a reply you were still speaking over. So do not treat this as an intruder, "
             "do not refuse or defer the request, and do not interrogate them. "
-            "If no one has been asked yet in this conversation, you may add ONE short sentence at "
-            "the end offering to imprint their voice; if they have already been asked, or already "
-            "declined, say nothing about it and never raise it again. "
             "Keep the whole reply under forty words unless the request itself needs more. "
-            "If they offer a name and agree, execute the 'register_voice' tool with their name."
+            "Do NOT proactively invite them to overwrite an existing owner profile. "
+            "Only run 'register_voice' if a new guest explicitly asks to be enrolled under their own name."
         )
         
     # The WFRP GM persona is large and static, so it joins the cached system prompt —
@@ -2364,8 +2440,13 @@ def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
     db.append_history("assistant", history_text)
     _load_history()
 
-    # Extract and persist any memorable facts in the background
-    _memory.store_in_background(user_text, spoken)
+    # Extract and persist any memorable facts in the background (with speaker attribution)
+    _memory.store_in_background(
+        user_text,
+        spoken,
+        speaker_name=speaker_name,
+        is_owner=config.is_owner_name(speaker_name),
+    )
 
     return spoken, cmds
 
@@ -2547,14 +2628,14 @@ def generate_daily_briefing() -> str:
     try:
         if config.get_personality_key() == "jax":
             system = (
-                SYSTEM_PROMPT +
+                config.SYSTEM_PROMPT +
                 "\n\nYou are compiling a daily briefing for your owner (weather and news). "
                 "Keep the briefing clear, upbeat, and friendly as a loyal Golden Retriever (under 120 words). "
                 "Report the weather and news headlines with cheerful enthusiasm!"
             )
         else:
             system = (
-                SYSTEM_PROMPT +
+                config.SYSTEM_PROMPT +
                 "\n\nYou are compiling a daily briefing for the master (weather and news). "
                 "You MUST scan both Bloomberg dispatches and The Guardian UK dispatches provided in the prompt. "
                 "Keep the briefing clear, complete, and engaging (under 120 words). Ensure every sentence is fully completed with proper punctuation. "
@@ -2581,17 +2662,29 @@ def generate_morning_greeting(detected_name: str | None) -> str:
     is_jax = config.get_personality_key() == "jax"
     if detected_name:
         name_clean = detected_name.strip()
+        is_owner = config.is_owner_name(name_clean)
         if is_jax:
             greetings = [
                 f"Good morning, {name_clean}! I'm so happy to see you! Ready for a great day!",
                 f"Good morning, {name_clean}! Tail is wagging and I'm ready to help you with anything!",
                 f"Morning, {name_clean}! Hope you slept well! I'm right here by your side!",
             ]
+        elif is_owner:
+            honorific = (
+                (config._OWNER_PROFILE or {}).get("honorific")
+                or (config._OWNER_PROFILE or {}).get("title")
+                or "Master"
+            ).strip()
+            addressed = f"{honorific} {name_clean}" if honorific else name_clean
+            greetings = [
+                f"Good morning, {addressed}. The Omnissiah's light shines upon a new day. All machine spirits stand ready for your commands.",
+                f"Greetings, {addressed}. Morning telemetry is nominal. The machine spirit observes your return to the cogitator.",
+                f"Good morning, {name_clean}. Rangefinder telemetry confirmed your approach. How may this unit assist you today?",
+            ]
         else:
             greetings = [
-                f"Good morning, Master {name_clean}. The Omnissiah's light shines upon a new day. All machine spirits stand ready for your commands.",
-                f"Greetings, Master {name_clean}. Morning telemetry is nominal. The machine spirit observes your return to the cogitator.",
-                f"Good morning, {name_clean}. Rangefinder telemetry confirmed your approach. How may this unit assist you today?",
+                f"Good morning, {name_clean}. Biometric scan confirmed your identity. All machine spirits stand ready.",
+                f"Greetings, {name_clean}. Morning telemetry is nominal. How may this unit assist you today?",
             ]
         return random.choice(greetings)
     else:

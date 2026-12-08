@@ -17,6 +17,7 @@ On non-Pi hosts: falls back to cv2.VideoCapture.
 """
 
 from __future__ import annotations
+import pathlib
 import threading
 import time
 
@@ -88,6 +89,7 @@ def _rate_limited() -> bool:
 
 
 def _get_vision_prompt(detected_name: str | None = None) -> tuple[str, str]:
+    is_owner = config.is_owner_name(detected_name)
     if config.get_personality_key() == "jax":
         sys_prompt = (
             config.SYSTEM_PROMPT
@@ -95,11 +97,21 @@ def _get_vision_prompt(detected_name: str | None = None) -> tuple[str, str]:
             "Describe what you see in front of you in 1-2 happy, enthusiastic sentences as a dog companion. "
             "NEVER use Sci-Fi or Tech-Priest jargon such as 'optical array', 'vestments', 'physiognomy', 'this unit', 'cogitators', 'auspex', 'telemetry', or 'servant of the Omnissiah'."
         )
-        prefix = f"[Recognized your owner and best friend '{detected_name}'] " if detected_name else ""
+        if detected_name and is_owner:
+            prefix = f"[Recognized your owner and best friend '{detected_name}'] "
+        elif detected_name:
+            prefix = f"[Recognized your friend '{detected_name}'] "
+        else:
+            prefix = ""
         user_prompt = prefix + "Describe who or what you see in 1 or 2 joyful, eager sentences as Jax. Be specific about what they are wearing or doing. No stage directions or asterisks."
     else:
         sys_prompt = config.SYSTEM_PROMPT
-        prefix = f"[Biometric Auspex: Identified visage of master '{detected_name}'] " if detected_name else ""
+        if detected_name and is_owner:
+            prefix = f"[Biometric Auspex: Identified visage of master '{detected_name}'] "
+        elif detected_name:
+            prefix = f"[Biometric Auspex: Identified registered visitor '{detected_name}'] "
+        else:
+            prefix = ""
         user_prompt = prefix + f"You have captured visual telemetry. Describe in one or two sentences what or who you observe, staying in character as {config.SKULL_NAME}. No stage directions, no asterisks."
     return sys_prompt, user_prompt
 
@@ -124,7 +136,8 @@ def _run_observation(jpeg_bytes: bytes) -> None:
         _display.set_targeting(False)
 
 
-def _apply_rotation(frame):
+def _apply_90_rotation(frame):
+    """Apply lossless 90/180/270 degree orientation rotation only (no affine warp)."""
     if frame is None:
         return None
     import cv2
@@ -135,15 +148,30 @@ def _apply_rotation(frame):
         frame = cv2.rotate(frame, cv2.ROTATE_180)
     elif rot == 270:
         frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return frame
 
+
+def _apply_fine_rotation(frame):
+    """Apply CAMERA_FINE_ROTATION for human-viewable display/vision JPEGs only.
+
+    Face detection (YuNet) and 5-point alignment (alignCrop) run BEFORE this warp
+    so recognition never suffers double-interpolation blur or clipped corners.
+    """
+    if frame is None:
+        return None
     fine_rot = getattr(config, "CAMERA_FINE_ROTATION", 0.0)
     if abs(fine_rot) > 0.01:
+        import cv2
         h, w = frame.shape[:2]
         center = (w // 2, h // 2)
         M = cv2.getRotationMatrix2D(center, fine_rot, 1.0)
         frame = cv2.warpAffine(frame, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
-
     return frame
+
+
+def _apply_rotation(frame):
+    """Apply both 90-degree orientation and fine tilt rotation."""
+    return _apply_fine_rotation(_apply_90_rotation(frame))
 
 
 _CAMERA_IDLE_STOP_SECS = 30.0  # stop the sensor after this long without a capture
@@ -214,7 +242,7 @@ def _open_backend():
                 cam["last_use"] = time.monotonic()
                 if arr is None:
                     return None
-                return _apply_rotation(arr)
+                return _apply_90_rotation(arr)
             except Exception as e:
                 print(f"[camera] Read error: {e}")
                 return None
@@ -247,7 +275,7 @@ def _open_cv2_backend():
         ret, frame = cap.read()
         if not ret or frame is None:
             return None
-        return _apply_rotation(frame)
+        return _apply_90_rotation(frame)
 
     def close():
         try:
@@ -284,7 +312,8 @@ def _capture_and_observe(read, reason: str) -> None:
     detected_name = face_rec.recognize(frame)
 
     print(f"[camera] {reason} — querying vision (biometrics: {detected_name})")
-    _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    display_frame = _apply_fine_rotation(frame)
+    _, buf = cv2.imencode(".jpg", display_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
     publish_camera_frame(buf.tobytes(), 5.0)
     
     # Run vision
@@ -436,7 +465,8 @@ def capture_still() -> tuple[bytes | None, str]:
             frame = read()
         if frame is None:
             return None, "The optic returned no frame."
-        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        display_frame = _apply_fine_rotation(frame)
+        ok, buf = cv2.imencode(".jpg", display_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
         if not ok:
             return None, "The frame could not be encoded."
         data = buf.tobytes()
@@ -468,9 +498,14 @@ def capture_on_demand() -> str:
             frame = read()
         if frame is None:
             return "Failed to capture frame from camera."
-        
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if _is_blank(gray):
+            return "The optic sees only darkness or an obstructed lens."
+
         detected_name = face_rec.recognize(frame)
-        _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        display_frame = _apply_fine_rotation(frame)
+        _, buf = cv2.imencode(".jpg", display_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
         publish_camera_frame(buf.tobytes(), 5.0)
         desc = _ask_vision(buf.tobytes(), detected_name)
         return desc
@@ -481,69 +516,103 @@ def capture_on_demand() -> str:
 
 
 def register_face(name: str) -> str:
-    """Capture a series of face images over 5 seconds to train face recognition."""
-    name = config.identity_name(name)
+    """Capture quality-gated raw facial frames into a staging dir, then atomically swap & train.
+
+    Saves full-resolution 90-degree-rotated (un-warped) sensor frames rather than
+    pre-cropped 112x112 boxes so future detector/embedder upgrades can re-align
+    and re-embed without forcing re-enrollment. Never deletes an existing profile
+    until the new capture succeeds.
+    """
+    name = config.canonical_identity_name(name)
     if not name:
         return "Invalid name for visage calibration: letters, digits, spaces, hyphens and apostrophes only."
     if not config.CAMERA_ENABLED:
         return "Camera interface is disabled in configuration."
-    
+
     backend = get_camera_backend()
     if backend is None:
         return "No camera backend could be initialized for visage calibration."
     read, _ = backend
-        
+
     import cv2
+    import shutil
+    import tempfile
     from core import display as _display
     from core import sfx
     from core import face_rec
-    
-    # Create directory for name
+
+    face_rec.FACES_DIR.mkdir(parents=True, exist_ok=True)
     target_dir = face_rec.FACES_DIR / name
-    if target_dir.exists():
-        import shutil
-        # Clear existing images for re-registration
-        shutil.rmtree(target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    
+    staging_dir = pathlib.Path(tempfile.mkdtemp(prefix=f".staging_{name}_", dir=str(face_rec.FACES_DIR)))
+
     print(f"[camera] Visage calibration started for: {name}")
     captured_count = 0
-    
+    rejected_reasons: list[str] = []
+
     _display.set_targeting(True)
     try:
-        # Capture 10 frames with 0.5s interval
-        for i in range(10):
-            time.sleep(0.5)
+        # Attempt up to 14 frames (~6s), stopping once 10 good frames are collected.
+        for _ in range(14):
+            if captured_count >= 10:
+                break
+            time.sleep(0.45)
             with _camera_lock:
                 frame = read()
             if frame is None:
                 continue
-                
-            res = face_rec.detect_face(frame)
-            _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+
+            display_frame = _apply_fine_rotation(frame)
+            _, buf = cv2.imencode(".jpg", display_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
             publish_camera_frame(buf.tobytes(), 5.0)
 
-            if res:
-                rotated_frame, face_rect = res
-                x, y_coord, w, h = face_rect
-                cropped = rotated_frame[y_coord : y_coord + h, x : x + w]
-                resized = cv2.resize(cropped, (112, 112))
-                # Save cropped BGR face
-                face_path = target_dir / f"face_{captured_count}_{int(time.time())}.jpg"
-                cv2.imwrite(str(face_path), resized)
-                captured_count += 1
-                
-                # Play audio indicator
-                sfx.play("servo_whir")
-                
-        if captured_count >= 5:
-            # Run training pipeline
-            train_msg = face_rec.train()
-            return f"Visage registered successfully. Captured {captured_count} facial frames. {train_msg}"
-        else:
-            return f"Visage calibration failed. Only captured {captured_count}/10 valid facial frames. Please ensure adequate lighting and align your face in front of my ocular sensor."
-            
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if _is_blank(gray):
+                rejected_reasons.append("blank_dark")
+                continue
+
+            faces = face_rec.detect_faces(frame, score_threshold=0.6)
+            if not faces:
+                rejected_reasons.append("no_face")
+                continue
+
+            ok, metrics = face_rec.assess_face_quality(frame, faces[0], min_iod=20.0, min_sharpness=15.0)
+            if not ok:
+                rejected_reasons.append(metrics.get("reason", "low_quality"))
+                print(f"[camera] Visage frame rejected: {metrics}")
+                continue
+
+            # Save full-res un-warped sensor frame for clean single-pass alignCrop() & future upgrades
+            face_path = staging_dir / f"raw_{captured_count}_{int(time.time())}.jpg"
+            cv2.imwrite(str(face_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            captured_count += 1
+            sfx.play("servo_whir")
+
+        if captured_count < 5:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            hint = f" (issues: {', '.join(sorted(set(rejected_reasons)))})" if rejected_reasons else ""
+            return (
+                f"Visage calibration failed. Only captured {captured_count}/5 required quality facial frames{hint}. "
+                "Existing profile was preserved. Please ensure adequate lighting and face my ocular sensor."
+            )
+
+        # Atomic-style directory swap with rollback safety
+        backup_dir = None
+        if target_dir.exists():
+            backup_dir = face_rec.FACES_DIR / f".backup_{name}_{int(time.time())}"
+            target_dir.rename(backup_dir)
+        try:
+            staging_dir.rename(target_dir)
+        except Exception:
+            if backup_dir and backup_dir.exists() and not target_dir.exists():
+                backup_dir.rename(target_dir)
+            raise
+        if backup_dir and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+        train_msg = face_rec.train()
+        return f"Visage registered successfully for {name}. Captured {captured_count} quality facial frames. {train_msg}"
     except Exception as e:
+        shutil.rmtree(staging_dir, ignore_errors=True)
         return f"Visage registration failed due to error: {e}"
     finally:
         _display.set_targeting(False)
@@ -574,12 +643,18 @@ def capture_and_identify() -> tuple[any, str | None, bool]:
 
         import cv2
         from core import face_rec
-        face_found = face_rec.face_present(frame)
-        detected_name = face_rec.recognize(frame)
 
-        # Publish latest frame for web streaming
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if _is_blank(gray):
+            return frame, None, False
+
+        match, face_found = face_rec.recognize_detailed(frame)
+        detected_name = match.name if (match and match.accepted) else None
+
+        # Publish upright frame for web streaming
         try:
-            _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            display_frame = _apply_fine_rotation(frame)
+            _, buf = cv2.imencode(".jpg", display_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
             publish_camera_frame(buf.tobytes(), 5.0)
         except Exception:
             pass

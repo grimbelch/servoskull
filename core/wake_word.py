@@ -55,9 +55,9 @@ def _to_target(audio: np.ndarray, native: int) -> np.ndarray:
     if native == TARGET_RATE:
         return audio
     g = gcd(TARGET_RATE, native)
-    # float32 conversion before resample_poly avoids int16 numerical zeroing bug
+    # float32 conversion + clip before int16 cast avoids zeroing and loud wraparound
     resampled = resample_poly(audio.astype(np.float32), TARGET_RATE // g, native // g)
-    return resampled.astype(np.int16)
+    return np.clip(np.rint(resampled), -32768, 32767).astype(np.int16)
 
 
 _ww_consecutive_failures = 0

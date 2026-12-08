@@ -130,6 +130,64 @@ def identity_name(name) -> str | None:
     return cleaned
 
 
+def canonical_identity_name(name, search_dirs: list[pathlib.Path] | None = None) -> str | None:
+    """Validate and canonicalize an identity name so case drift never creates duplicate
+    profiles on case-sensitive filesystems (e.g. 'sean' vs 'Sean').
+
+    Checks existing profile directories first (so an existing directory is never
+    duplicated by differing case), then owner.json, then preserves mixed case
+    (e.g. 'McLeod') while title-casing all-lowercase new names."""
+    cleaned = identity_name(name)
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+
+    dirs = search_dirs if search_dirs is not None else [data_path("faces"), data_path("voices")]
+    for root in dirs:
+        try:
+            if not root.exists():
+                continue
+            for entry in sorted(root.iterdir()):
+                if entry.is_dir() and not entry.name.startswith(".") and entry.name.lower() == low:
+                    return entry.name
+        except OSError:
+            continue
+
+    owner = str((globals().get("_OWNER_PROFILE") or {}).get("name") or "").strip()
+    if owner and owner.lower() == low:
+        return owner
+
+    return cleaned.title() if cleaned.islower() else cleaned
+
+
+def owner_name() -> str | None:
+    """Return the configured owner's name from owner.json, or None if unset."""
+    val = str((globals().get("_OWNER_PROFILE") or {}).get("name") or "").strip()
+    if not val or val.lower() == "master":
+        return None
+    return val
+
+
+def is_owner_name(name: str | None) -> bool:
+    """True if `name` matches the configured owner's full name, first name, or aliases."""
+    if not name:
+        return False
+    profile = globals().get("_OWNER_PROFILE") or {}
+    raw_owner = str(profile.get("name") or "").strip()
+    if not raw_owner or raw_owner.lower() == "master":
+        return False
+    target = str(name).strip().lower()
+    candidates = {raw_owner.lower()}
+    first = raw_owner.split()[0].lower()
+    if first and first != "master":
+        candidates.add(first)
+    for alias in (profile.get("aliases") or []):
+        a = str(alias or "").strip().lower()
+        if a and a != "master":
+            candidates.add(a)
+    return target in candidates
+
+
 def _load_settings() -> dict:
     p = USER_DATA_DIR / "settings.json"
     try:
@@ -184,11 +242,14 @@ def save_settings(new_settings: dict) -> None:
 
 
 def save_owner_profile(data: dict) -> None:
-    """Save updated owner profile data to USER_DATA_DIR/owner.json."""
-    global _OWNER_PROFILE
+    """Save updated owner profile data to USER_DATA_DIR/owner.json and refresh persona globals."""
+    global _OWNER_PROFILE, SYSTEM_PROMPT, OWNER_LOCATION
     p = USER_DATA_DIR / "owner.json"
     atomic_write(p, json.dumps(data, indent=2), mode=0o600)
     _OWNER_PROFILE = data
+    if "_persona" in globals() and "SKULL_NAME" in globals():
+        SYSTEM_PROMPT = _persona.build_system_prompt(_OWNER_PROFILE, SKULL_NAME)
+        OWNER_LOCATION = _persona.owner_location(_OWNER_PROFILE)
 
 
 def set_honorific(new_honorific: str) -> str:
@@ -760,6 +821,17 @@ def set_silence_duration(seconds: float) -> str:
 # Only used if no background model could be trained; normally speaker_id calibrates
 # a likelihood-ratio threshold against the background model when it trains.
 SPEAKER_ID_THRESHOLD = float(_cfg("SPEAKER_ID_THRESHOLD", "-60.0"))
+
+# ── Face recognition settings ────────────────────────────────────────────────────
+# Pluggable face embedder backend:
+#   "sface"       — OpenCV SFace (Apache-2.0, bundled, commercially clean default)
+#   "edgeface_s"  — Personal/non-commercial opt-in ONNX embedder (112x112 RGB ArcFace)
+#   "onnx"        — Custom 112x112 RGB ArcFace ONNX model at FACE_EMBEDDER_MODEL_PATH
+FACE_EMBEDDER = _cfg("FACE_EMBEDDER", "sface").strip().lower() or "sface"
+FACE_EMBEDDER_MODEL_PATH = _cfg("FACE_EMBEDDER_MODEL_PATH", "").strip()
+FACE_COSINE_THRESHOLD = float(_cfg("FACE_COSINE_THRESHOLD", "0.363"))
+# Minimum gap between top-1 and runner-up enrolled identities when >=2 profiles exist.
+FACE_ID_MARGIN = float(_cfg("FACE_ID_MARGIN", "0.06"))
 
 
 # ── Persona (character = product data; owner profile = user data) ─────────────────

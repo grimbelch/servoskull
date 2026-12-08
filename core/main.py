@@ -371,13 +371,17 @@ _BARGE_IN_RECENT_SECS = 30.0
 _barge_in_at = 0.0
 
 
-def _carry_speaker_forward(speaker_name: str | None) -> str | None:
-    """Reuse the last identified speaker when this turn was too short to judge.
+def _carry_speaker_forward(speaker_name: str | None, *, rejected: bool = False) -> str | None:
+    """Reuse the last identified speaker when this turn was too short/ambiguous to judge.
 
-    Only ever fills in an unknown; a positive identification always wins, so a
-    second person taking over is still recognised as themselves.
+    Respects a decisive rejection (`rejected=True`): clears `_last_identified` and
+    returns None so a stranger speaking within 90s is never attributed to the
+    previous speaker.
     """
     global _last_identified
+    if rejected:
+        _last_identified = None
+        return None
     now = time.time()
     if speaker_name:
         _last_identified = (speaker_name, now)
@@ -389,6 +393,13 @@ def _carry_speaker_forward(speaker_name: str | None) -> str | None:
                   f"({now - when:.0f}s since last positive match).")
             return name
     return None
+
+
+def forget_carried_speaker(name: str) -> None:
+    """Clear the in-memory carried speaker if it matches `name` (called on identity purge)."""
+    global _last_identified
+    if _last_identified and name and _last_identified[0].lower() == name.lower():
+        _last_identified = None
 
 
 def is_speech_active() -> bool:
@@ -855,27 +866,87 @@ def _spotify_poller_loop():
             time.sleep(30.0)
 
 
-# Maintenance commands (update / reboot / shutdown) are matched in core/intents.py
-# and confirmed with a spoken "yes" before they run.
-_MAINT_LABELS = {"update": "a system update", "reboot": "a full reboot", "shutdown": "a full shutdown",
-                 "purge": "an identity purge"}
+# Maintenance commands (update / reboot / shutdown) are confirmed with a spoken "yes".
+# Destructive biometric actions (purge / overwrite existing profile) require reading
+# aloud a 4-digit physical-presence code shown on the eye screen — keeping the eye
+# code ungated as root of trust so the owner can never be locked out by a cold or mic swap.
+_MAINT_LABELS = {
+    "update": "a system update",
+    "reboot": "a full reboot",
+    "shutdown": "a full shutdown",
+    "purge": "an identity purge",
+    "overwrite_voice": "overwriting the voice profile",
+    "overwrite_face": "overwriting the face profile",
+}
+_EYE_CODE_ACTIONS = frozenset({"purge", "overwrite_voice", "overwrite_face"})
 _MAINT_CONFIRM_SECS = 30.0
+_EYE_CODE_CONFIRM_SECS = 60.0
+
+
+def _arm_eye_code_if_needed(action: str) -> None:
+    """Display a fresh 4-digit confirmation code on the physical eye for biometric actions."""
+    if action not in _EYE_CODE_ACTIONS:
+        return
+    try:
+        from core import web
+        display.show_access_code(
+            web.issue_confirm_code(),
+            _EYE_CODE_CONFIRM_SECS,
+            header="CONFIRM ACTION",
+            footer="READ CODE ALOUD",
+        )
+    except Exception as e:
+        print(f"[skull] Eye confirmation code display error: {e}")
 
 
 def _maintenance_prompt(action: str, arg: str | None = None) -> str:
     label = _MAINT_LABELS[action]
     if action == "purge":
         if config.PERSONALITY.get("eye_animation") == "dog":
-            return f"Do you really want me to forget {arg} completely, face, voice and memories? Say yes if you're sure!"
-        return (f"Master, confirm the purge of all visage, vox and memory records for {arg}? "
-                "This cannot be undone. Speak yes to proceed.")
+            return (f"Do you really want me to forget {arg} completely, face, voice and memories? "
+                    "Read the four digit code on my eye screen to confirm, or say cancel!")
+        return (f"Confirm the purge of all visage, vox and memory records for {arg}? "
+                "This cannot be undone. Speak the four digit code shown on my ocular to proceed, or say cancel.")
+    if action == "overwrite_voice":
+        if config.PERSONALITY.get("eye_animation") == "dog":
+            return (f"I already have a voice saved for {arg}! "
+                    "Read the four digit code on my eye screen to replace it, or say cancel.")
+        return (f"A vox profile for {arg} already exists in the archives. "
+                "Speak the four digit code shown on my ocular to overwrite it, or say cancel.")
+    if action == "overwrite_face":
+        if config.PERSONALITY.get("eye_animation") == "dog":
+            return (f"I already remember {arg}'s face! "
+                    "Read the four digit code on my eye screen to replace it, or say cancel.")
+        return (f"A visage profile for {arg} already exists in the archives. "
+                "Speak the four digit code shown on my ocular to overwrite it, or say cancel.")
     if config.PERSONALITY.get("eye_animation") == "dog":
         return f"Do you really want {label}? Say yes if you're sure!"
     return f"Master, confirm {label} of this unit? Speak yes to proceed."
 
 
+def _run_voice_enrollment(name: str, on_wake) -> None:
+    from core import speaker_id
+    eyes.on()
+    intro = (
+        f"Okay, let's learn {name}'s voice! Answer {speaker_id.VOICE_ENROLLMENT_PROMPT_COUNT} quick questions in full sentences."
+        if _is_dog()
+        else f"Voice imprint protocol for {name}. Answer {speaker_id.VOICE_ENROLLMENT_PROMPT_COUNT} inquiries in full sentences."
+    )
+    _speak_interruptible(tts.synthesize(intro), on_wake)
+    result = speaker_id.register_voice(name)
+    print(f"[skull] {result}")
+    done_line = (
+        f"All done! I'll recognize {name}'s voice now!" if _is_dog()
+        else f"Voice imprint for {name} is sealed in the archives."
+    ) if "complete" in result.lower() else (
+        "Hmm, I didn't get enough clear audio. Let's try again in a bit!" if _is_dog()
+        else "The voice imprint rite has failed. Existing archives remain intact."
+    )
+    _speak_interruptible(tts.synthesize(done_line), on_wake)
+
+
 def _run_maintenance(action: str, arg: str | None, on_wake) -> None:
-    """Announce and carry out a confirmed update, reboot, shutdown or identity purge."""
+    """Announce and carry out a confirmed update, reboot, shutdown, purge, or profile overwrite."""
     if action == "purge":
         result = brain._execute_purge_identity(arg)
         print(f"[skull] {result}")
@@ -884,6 +955,21 @@ def _run_maintenance(action: str, arg: str | None, on_wake) -> None:
             _speak_interruptible(tts.synthesize(result), on_wake)
         except Exception:
             pass
+        return
+    if action == "overwrite_voice":
+        try:
+            _run_voice_enrollment(arg or config.owner_name() or "Master", on_wake)
+        except Exception as e:
+            print(f"[skull] Confirmed voice overwrite error: {e}")
+        return
+    if action == "overwrite_face":
+        try:
+            result = camera.register_face(arg or config.owner_name() or "Master")
+            print(f"[skull] {result}")
+            eyes.on()
+            _speak_interruptible(tts.synthesize(result), on_wake)
+        except Exception as e:
+            print(f"[skull] Confirmed face overwrite error: {e}")
         return
     key, default = {
         "update": ("update_message", "Initiating system update."),
@@ -904,20 +990,20 @@ def _run_maintenance(action: str, arg: str | None, on_wake) -> None:
     _execute_pending_system_command()
 
 
-# Update/reboot/shutdown/identity purge requested by Claude's tools. Nothing runs
-# until the user confirms aloud: the main loop picks the request up after the
-# reply and asks. Stored as (action, argument) — the argument is the name for a purge.
+# Update/reboot/shutdown/purge/profile-overwrite requested by Claude's tools.
+# Nothing runs until confirmed: the main loop picks the request up after the reply.
 _maintenance_requested: tuple[str, str | None] | None = None
 
 
 def request_maintenance(action: str, arg: str | None = None) -> str:
-    """Tool callback for self_update / reboot_system / shutdown_system / purge_identity."""
+    """Tool callback for self_update / reboot / shutdown / purge_identity / profile overwrites."""
     global _maintenance_requested
     _maintenance_requested = (action, arg)
-    print(f"[skull] Claude requested {action}{f' of {arg}' if arg else ''} — will ask the user to confirm aloud.")
-    return (f"{_MAINT_LABELS[action].capitalize()} has NOT been started. It needs the user's spoken "
-            "confirmation, which the system will ask for immediately after your reply. Reply with one "
-            "short sentence at most, and do not say that it is happening.")
+    how = "the 4-digit eye code" if action in _EYE_CODE_ACTIONS else "spoken confirmation"
+    print(f"[skull] Claude requested {action}{f' of {arg}' if arg else ''} — awaiting {how}.")
+    return (f"{_MAINT_LABELS[action].capitalize()} has NOT been started. It requires {how}, "
+            "which the system will prompt for immediately after your reply. Reply with one "
+            "short sentence at most, and do not say that it has happened.")
 
 
 def _take_maintenance_request() -> tuple[str, str | None] | None:
@@ -1055,8 +1141,15 @@ def _morning_greeting_watcher() -> None:
                 continue
 
             if not detected_name:
-                # Human face detected at console in morning — default to Master Sean if match score was slightly below threshold
-                detected_name = getattr(config, "OWNER_NAME", "Sean") or "Sean"
+                from core import face_rec
+                if not face_rec.has_profiles():
+                    # Uncalibrated unit (zero face profiles enrolled): default to the configured
+                    # owner from owner.json (never a hardcoded name) so the owner is not greeted
+                    # as an intruder before running visage calibration.
+                    detected_name = config.owner_name()
+                    print(f"[morning] No face profiles enrolled yet — defaulting greeting to owner '{detected_name}'.")
+                else:
+                    print("[morning] Face detected but did not match any enrolled profile — greeting as visitor.")
 
             print(f"[morning] Morning target identified as '{detected_name}' at {cm:.1f} cm (<= {threshold:.0f} cm) — delivering morning greeting...")
 
@@ -1167,6 +1260,7 @@ class _Turn:
     skip_ack: bool = False
     briefing_awaiting: bool = False
     pending_maintenance: tuple | None = None   # (action, arg, expires_at)
+    from_web: bool = False
 
 
 def _wake_word_guard(text: str):
@@ -1214,6 +1308,37 @@ def _h_maintenance_reply(intent, turn: _Turn) -> bool:
     action, arg, expires = turn.pending_maintenance
     turn.pending_maintenance = None
     answer = intent.args["answer"]
+    if action in _EYE_CODE_ACTIONS:
+        from core import web
+        if time.time() > expires:
+            web.clear_confirm_code()
+            display.idle()
+            print(f"[skull] Biometric action '{action}' confirmation expired — treating utterance as new request.")
+            return False
+        if answer == "no":
+            web.clear_confirm_code()
+            display.idle()
+            print(f"[skull] Biometric action '{action}' cancelled by user.")
+            _say(turn, "Understood. Standing down.")
+            return True
+        if web.verify_confirm_code(turn.user_text):
+            display.idle()
+            print(f"[skull] Biometric action '{action}' confirmed via eye code.")
+            _run_maintenance(action, arg, turn.on_wake)
+            return True
+        remaining = web.confirm_code_remaining_tries()
+        if remaining > 0:
+            turn.pending_maintenance = (action, arg, expires)
+            turn.skip_wake_word = True
+            turn.skip_ack = True
+            print(f"[skull] Biometric code mismatch ({remaining} attempt(s) left).")
+            _say(turn, "That code did not match. Read the four digits on my eye again, or say cancel.")
+            return True
+        web.clear_confirm_code()
+        display.idle()
+        print(f"[skull] Biometric action '{action}' failed max confirmation tries — cancelled.")
+        _say(turn, "Too many incorrect codes. Standing down.")
+        return True
     if answer == "yes" and time.time() <= expires:
         print(f"[skull] Maintenance '{action}' confirmed.")
         _run_maintenance(action, arg, turn.on_wake)
@@ -1501,21 +1626,29 @@ def _h_maintenance_command(intent, turn: _Turn) -> bool:
 
 
 def _h_voice_registration(intent, turn: _Turn) -> bool:
-    # Handled directly: when the voice model mistakes the owner for a stranger
-    # (e.g. after a mic change), the model would rightly refuse to let an
-    # "unknown" speaker re-register as the owner.
-    name = (intent.args["name"] or config._OWNER_PROFILE.get("name") or "Master").strip().title()
-    print(f"[skull] Voice registration for '{name}'.")
+    # Handled directly so a misidentified owner (e.g. after a mic change or cold)
+    # can still initiate re-enrollment — gated by the physical eye-screen code
+    # whenever an existing profile would be overwritten (unless already sent
+    # from the authenticated web remote).
+    raw_name = intent.args["name"] or config.owner_name()
+    if not raw_name:
+        _say(turn, "Please tell me what name you want me to register your voice under.")
+        return True
+    name = config.canonical_identity_name(raw_name)
+    if not name:
+        _say(turn, "Invalid name for voice registration.")
+        return True
+    print(f"[skull] Voice registration requested for '{name}' (from_web={turn.from_web}).")
     try:
         from core import speaker_id
-        eyes.on()
-        _speak_interruptible(tts.synthesize(
-            f"Voice imprint protocol for {name}. Answer five inquiries in full sentences."), turn.on_wake)
-        result = speaker_id.register_voice(name)
-        print(f"[skull] {result}")
-        _speak_interruptible(tts.synthesize(
-            f"Voice imprint for {name} is sealed in the archives." if "complete" in result.lower()
-            else "The voice imprint rite has failed. Consult the logs."), turn.on_wake)
+        if speaker_id.has_profile(name) and not turn.from_web:
+            turn.pending_maintenance = ("overwrite_voice", name, time.time() + _EYE_CODE_CONFIRM_SECS)
+            _arm_eye_code_if_needed("overwrite_voice")
+            _say(turn, _maintenance_prompt("overwrite_voice", name))
+            turn.skip_wake_word = True
+            turn.skip_ack = True
+            return True
+        _run_voice_enrollment(name, turn.on_wake)
     except Exception as e:
         print(f"[skull] Voice registration error: {e}")
     return True
@@ -1677,6 +1810,9 @@ def main():
     brain.register_reboot_cb(lambda: request_maintenance("reboot"))
     brain.register_shutdown_cb(lambda: request_maintenance("shutdown"))
     brain.register_purge_identity_cb(lambda name: request_maintenance("purge", name))
+    brain.register_overwrite_face_cb(lambda name: request_maintenance("overwrite_face", name))
+    brain.register_overwrite_voice_cb(lambda name: request_maintenance("overwrite_voice", name))
+    brain.register_forget_carried_speaker_cb(forget_carried_speaker)
     brain.register_switch_personality_cb(switch_personality)
 
     # Restore the last volume asked for (50% the first time)
@@ -1878,10 +2014,16 @@ def main():
             web_wake = web.pop_wake_request()
 
             run_brain = False
+            from_web = False
+            speaker_rejected = False
             if web_item:
-                user_text, speaker_name = web_item
+                if len(web_item) == 3:
+                    user_text, speaker_name, from_web = web_item
+                else:
+                    user_text, speaker_name = web_item
+                    from_web = True
                 if not speaker_name:
-                    speaker_name = config._OWNER_PROFILE.get("name", "User")
+                    speaker_name = config.owner_name() or "Owner"
                 run_brain = True
                 skip_ack = True
                 play_ack_sound = False
@@ -1968,7 +2110,13 @@ def main():
                     # Check if a web command came in during the wait
                     web_item = web.get_queued_command()
                     if not detected and web_item:
-                        user_text, speaker_name = web_item
+                        if len(web_item) == 3:
+                            user_text, speaker_name, from_web = web_item
+                        else:
+                            user_text, speaker_name = web_item
+                            from_web = True
+                        if not speaker_name:
+                            speaker_name = config.owner_name() or "Owner"
                         run_brain = True
                         skip_ack = True
                         play_ack_sound = False
@@ -2022,10 +2170,12 @@ def main():
 
                 # Wake phrase plays first (blocking) so the mic doesn't pick up the skull's
                 # own speaker output. Recording starts after playback finishes.
+                _played_ack = False
                 if play_ack_sound:
                     if _barge_wav is not None:
                         try:
                             audio.play_wav_bytes(_barge_wav, output_device=config.VOICE_OUTPUT_DEVICE)
+                            _played_ack = True
                         except Exception:
                             pass
                     elif _wake_wavs:
@@ -2034,6 +2184,7 @@ def main():
                                 random.choice(_wake_wavs),
                                 output_device=config.VOICE_OUTPUT_DEVICE,
                             )
+                            _played_ack = True
                         except Exception:
                             pass
 
@@ -2123,16 +2274,20 @@ def main():
                 global _barge_in_at
                 if time.time() - _barge_in_at < _BARGE_IN_RECENT_SECS:
                     _barge_in_at = 0.0
-                    _trimmed = audio.drop_leading(pcm, pcm_rate, _BARGE_IN_TRIM_SECS)
-                    if len(_trimmed) < len(pcm):
-                        _spk_wav = audio.pcm_to_wav_bytes(_trimmed, pcm_rate)
-                        print(f"[skull] Barged-in command: scoring the voice without its "
-                              f"first {_BARGE_IN_TRIM_SECS:.1f}s of echo residue.")
+                    # Only trim leading echo residue on the no-ack path where recording
+                    # started immediately after interrupted playback; when an ack phrase
+                    # already played blocking to completion, playback was already silent.
+                    if not _played_ack:
+                        _trimmed = audio.drop_leading(pcm, pcm_rate, _BARGE_IN_TRIM_SECS)
+                        if len(_trimmed) < len(pcm):
+                            _spk_wav = audio.pcm_to_wav_bytes(_trimmed, pcm_rate)
+                            print(f"[skull] Barged-in command (no ack): scoring the voice without its "
+                                  f"first {_BARGE_IN_TRIM_SECS:.1f}s of echo residue.")
 
                 def _identify_speaker():
                     try:
                         from core import speaker_id
-                        _spk_result[0] = speaker_id.identify_speaker(_spk_wav)
+                        _spk_result[0] = speaker_id.identify_speaker_result(_spk_wav)
                     except Exception as e:
                         print(f"[skull] Speaker identification error: {e}")
 
@@ -2157,7 +2312,13 @@ def main():
                         _stt_wav = audio.pcm_to_wav_bytes(*audio.to_speech_rate(pcm, pcm_rate))
                         user_text = transcribe.transcribe(_stt_wav)
                     _spk_thread.join(timeout=10.0)
-                    speaker_name = _spk_result[0]
+                    _res = _spk_result[0]
+                    if _res is not None:
+                        speaker_name = _res.name
+                        speaker_rejected = (_res.status == "reject")
+                    else:
+                        speaker_name = None
+                        speaker_rejected = False
                 except Exception as e:
                     print(f"[skull] STT error: {e}")
                     _explain_stt_failure(e)
@@ -2168,7 +2329,8 @@ def main():
                     _acknowledge_silence()
                     continue
 
-            speaker_name = _carry_speaker_forward(speaker_name)
+            if not from_web:
+                speaker_name = _carry_speaker_forward(speaker_name, rejected=speaker_rejected)
             spk_label = speaker_name if speaker_name else "User"
             print(f"[skull] Heard ({spk_label}): {user_text}")
 
@@ -2177,7 +2339,8 @@ def main():
             # ── 3a. Local intents (handled without the model) ─────────────────────
             turn = _Turn(user_text=user_text, text=_t, speaker_name=speaker_name, on_wake=on_wake,
                          briefing_awaiting=_briefing_awaiting_response,
-                         pending_maintenance=_pending_maintenance)
+                         pending_maintenance=_pending_maintenance,
+                         from_web=from_web)
             handled = _run_local_intents(turn)
             _briefing_awaiting_response = turn.briefing_awaiting
             _pending_maintenance = turn.pending_maintenance
@@ -2213,7 +2376,8 @@ def main():
             _brain_failed = False
             try:
                 reply, spotify_cmds = brain.respond(user_text, speaker_name=speaker_name, on_tool_use=_announce_search,
-                                                    on_text=None if _is_hymn_req else _streamer.feed)
+                                                    on_text=None if _is_hymn_req else _streamer.feed,
+                                                    from_web=from_web)
             except Exception as e:
                 print(f"[skull] Brain error: {e}")
                 _brain_failed = True
@@ -2376,19 +2540,21 @@ def main():
                         _briefing_awaiting_response = False
                         set_speech_active(False)
 
-            # ── 7b. Ask to confirm an update/reboot/shutdown/purge that Claude requested ─
+            # ── 7b. Ask to confirm an update/reboot/shutdown/purge/overwrite that Claude requested ─
             _requested = _take_maintenance_request()
             if _requested:
                 _req_action, _req_arg = _requested
-                _pending_maintenance = (_req_action, _req_arg, time.time() + _MAINT_CONFIRM_SECS)
+                _ttl = _EYE_CODE_CONFIRM_SECS if _req_action in _EYE_CODE_ACTIONS else _MAINT_CONFIRM_SECS
+                _pending_maintenance = (_req_action, _req_arg, time.time() + _ttl)
                 eyes.set_confirming(_pending_maintenance[2])
+                _arm_eye_code_if_needed(_req_action)
                 try:
                     set_speech_active(True)
                     eyes.on()
                     _speak_interruptible(tts.synthesize(_maintenance_prompt(_req_action, _req_arg)), on_wake)
                 except Exception:
                     set_speech_active(False)
-                skip_wake_word = True  # listen straight away for the yes/no
+                skip_wake_word = True  # listen straight away for the yes/no or 4-digit eye code
                 skip_ack = True
 
             # ── 8. Execute pending system commands (reboot/shutdown/switch) ───────────

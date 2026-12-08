@@ -302,15 +302,86 @@ def update_memory_fact(old_fact: str, new_fact: str, longterm: bool = False, per
             (new_fact, old_fact, 1 if longterm else 0, p)
         )
 
-def remove_facts_by_name(name: str, personality: Optional[str] = None) -> int:
+def remove_history_by_speaker(name: str, personality: Optional[str] = None) -> int:
+    """Remove conversation exchanges attributed to `[name]: ...` (user + paired assistant reply).
+
+    Deletes each matched user turn along with any immediately following assistant
+    row(s) of the same personality, and strips any orphaned leading assistant row,
+    preserving strict user/assistant role alternation required by the Messages API.
+    Returns the number of deleted rows.
+    """
+    clean = (name or "").strip()
+    if not clean:
+        return 0
     conn = _get_conn()
-    name_like = f"%{name}%"
+    prefix = f"[{clean.lower()}]:"
+    with conn:
+        if personality:
+            personalities = [_current_personality(personality)]
+        else:
+            personalities = [
+                r["personality"]
+                for r in conn.execute("SELECT DISTINCT personality FROM history").fetchall()
+            ]
+        to_delete: list[int] = []
+        for p in personalities:
+            rows = conn.execute(
+                "SELECT id, role, content FROM history WHERE personality = ? ORDER BY id ASC",
+                (p,),
+            ).fetchall()
+            skip_following_assistant = False
+            matched_any_in_p = False
+            kept_roles: list[tuple[int, str]] = []
+            for r in rows:
+                role = r["role"]
+                content = (r["content"] or "").strip().lower()
+                if role == "user" and content.startswith(prefix):
+                    to_delete.append(r["id"])
+                    skip_following_assistant = True
+                    matched_any_in_p = True
+                elif role == "assistant" and skip_following_assistant:
+                    to_delete.append(r["id"])
+                else:
+                    skip_following_assistant = False
+                    kept_roles.append((r["id"], role))
+            # Only strip an orphaned leading assistant row if we actually removed
+            # a turn from this personality — never touch unrelated personalities or
+            # return false-positive deletions when the name had zero history rows.
+            if matched_any_in_p:
+                for rid, role in kept_roles:
+                    if role == "assistant":
+                        to_delete.append(rid)
+                    else:
+                        break
+        if not to_delete:
+            return 0
+        placeholders = ",".join("?" for _ in to_delete)
+        cursor = conn.execute(f"DELETE FROM history WHERE id IN ({placeholders})", to_delete)
+        return cursor.rowcount
+
+
+def remove_facts_by_name(name: str, personality: Optional[str] = None) -> int:
+    """Remove memory facts mentioning `name` using strict word-boundary matching.
+
+    Avoids SQL `LIKE '%name%'` false hits (e.g. purging 'Al' deleting 'always').
+    """
+    import re
+    clean = (name or "").strip()
+    if not clean:
+        return 0
+    pattern = re.compile(rf"(?<!\w){re.escape(clean)}(?!\w)", re.IGNORECASE)
+    conn = _get_conn()
     with conn:
         if personality:
             p = _current_personality(personality)
-            cursor = conn.execute("DELETE FROM memory_facts WHERE fact LIKE ? AND personality = ?", (name_like, p))
+            rows = conn.execute("SELECT id, fact FROM memory_facts WHERE personality = ?", (p,)).fetchall()
         else:
-            cursor = conn.execute("DELETE FROM memory_facts WHERE fact LIKE ?", (name_like,))
+            rows = conn.execute("SELECT id, fact FROM memory_facts").fetchall()
+        ids = [r["id"] for r in rows if pattern.search(r["fact"] or "")]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        cursor = conn.execute(f"DELETE FROM memory_facts WHERE id IN ({placeholders})", ids)
         return cursor.rowcount
 
 # ── Reminders API ───────────────────────────────────────────────────────────

@@ -1,280 +1,775 @@
 """
-Lightweight biometric face recognition module using OpenCV SFace deep face embeddings.
-Keeps biometric profiles stored in USER_DATA_DIR/faces/ and stores embeddings in face_model.pkl.
+Biometric face detection, 5-point alignment, and recognition module.
+
+Uses OpenCV YuNet (face_detection_yunet_2023mar.onnx, Apache-2.0) uniformly for
+face detection and 5-point landmarks, followed by single-pass 4-DoF similarity
+alignment onto the canonical 112x112 ArcFace template.
+
+Supports a pluggable embedder via config.FACE_EMBEDDER:
+  - "sface" (default, Apache-2.0): bundled OpenCV SFace (128-D)
+  - "edgeface_s" / "onnx": optional personal/non-commercial 112x112 RGB ArcFace
+    ONNX model executed on the shared onnxruntime CPU provider.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 import os
-import pickle
 import pathlib
+import pickle
+import tempfile
 import threading
 import numpy as np
 import cv2
 import requests
+
 from core import config
 
-# Directories
+# Keep OpenCV from spinning all 4 Cortex-A76 cores and starving the eye display / wake word.
+try:
+    if hasattr(cv2, "setNumThreads"):
+        cv2.setNumThreads(2)
+except Exception:
+    pass
+
+_REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
+
+# Directories & model assets
 FACES_DIR = pathlib.Path(config.data_path("faces"))
 MODEL_PATH = FACES_DIR / "face_model.pkl"
 MODEL_DIR = pathlib.Path(config.data_path("models"))
-SFACE_MODEL_PATH = MODEL_DIR / "face_recognition_sface_2021dec.onnx"
+
+_BUNDLED_SFACE_PATH = _REPO_DIR / "models" / "face_recognition_sface_2021dec.onnx"
+SFACE_MODEL_PATH = _BUNDLED_SFACE_PATH if _BUNDLED_SFACE_PATH.exists() else (MODEL_DIR / "face_recognition_sface_2021dec.onnx")
 SFACE_MODEL_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx"
 
-# Load the face detector Cascade
-try:
-    _cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml" if hasattr(cv2, "data") else "haarcascade_frontalface_default.xml"
-    _face_cascade = cv2.CascadeClassifier(_cascade_path) if hasattr(cv2, "CascadeClassifier") else None
-except Exception:
-    _face_cascade = None
+_YUNET_MODEL_PATH = _REPO_DIR / "face_detection_yunet_2023mar.onnx"
 
-# Active trained model cache
-_embeddings_db: dict[str, list[np.ndarray]] = {}
-_recognizer = None
+# Bump whenever alignment or embedding format changes so stale pickles trigger re-embedding.
+MODEL_VERSION = 2
 
-def ensure_model_exists() -> None:
-    """Download SFace ONNX model if not already present."""
-    if SFACE_MODEL_PATH.exists():
-        return
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"[face_rec] Downloading SFace face recognition model from {SFACE_MODEL_URL}...")
-    try:
-        response = requests.get(SFACE_MODEL_URL, stream=True, timeout=30)
-        response.raise_for_status()
-        with SFACE_MODEL_PATH.open("wb") as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                f.write(chunk)
-        print("[face_rec] SFace model downloaded successfully.")
-    except Exception as e:
-        print(f"[face_rec] Failed to download SFace model: {e}")
-        # Delete partial file if failed
-        if SFACE_MODEL_PATH.exists():
-            try:
-                SFACE_MODEL_PATH.unlink()
-            except Exception:
-                pass
-        raise
+# Canonical 5-point ArcFace reference landmarks for 112x112 alignment:
+# [right_eye, left_eye, nose_tip, right_mouth, left_mouth] (image coordinates, matching YuNet).
+_ARCFACE_DST_112 = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
 
-def _get_recognizer():
-    """Lazily load and cache the SFace FaceRecognizerSF."""
-    global _recognizer
-    if _recognizer is None:
-        ensure_model_exists()
-        _recognizer = cv2.FaceRecognizerSF.create(str(SFACE_MODEL_PATH), "")
-    return _recognizer
-
-def load_model() -> bool:
-    """Load the trained face recognition embeddings from disk. Returns True on success."""
-    global _embeddings_db
-    if not MODEL_PATH.exists():
-        _embeddings_db = {}
-        return False
-    try:
-        with MODEL_PATH.open("rb") as f:
-            _embeddings_db = pickle.load(f)
-        print(f"[face_rec] Loaded biometric database with {len(_embeddings_db)} profiles: {list(_embeddings_db.keys())}")
-        return True
-    except Exception as e:
-        print(f"[face_rec] Failed to load model: {e}")
-        _embeddings_db = {}
-        return False
-
-_YUNET_MODEL_PATH = pathlib.Path(__file__).resolve().parent.parent / "face_detection_yunet_2023mar.onnx"
+# Thread-safe model & gallery state (OpenCV dnn.Net.forward is NOT thread-safe).
 _yunet = None
 _yunet_lock = threading.Lock()
 
+_sface_recognizer = None
+_onnx_embedder = None
+_onnx_embedder_path: str | None = None
+_onnx_fallback_warned = False
+_recognizer_lock = threading.Lock()
 
-def face_present(img, score_threshold: float = 0.6) -> bool:
-    """True if any face is visible, including turned or partly occluded faces.
+_embeddings_db: dict[str, list[np.ndarray]] = {}
+_loaded_embedder: str | None = None
+_db_lock = threading.RLock()
+_train_lock = threading.Lock()
+_retrain_in_progress = False
+_retrain_attempted = False
 
-    Uses the YuNet DNN detector, which handles three-quarter profiles that the
-    frontal Haar cascade misses; falls back to detect_face() if YuNet is unavailable.
-    Presence check only — recognition and training keep using detect_face().
-    """
-    global _yunet
-    if img is None:
-        return False
-    try:
-        with _yunet_lock:
-            if _yunet is None:
-                _yunet = cv2.FaceDetectorYN.create(str(_YUNET_MODEL_PATH), "", (320, 320), score_threshold)
-            h, w = img.shape[:2]
-            _yunet.setInputSize((w, h))
-            _, faces = _yunet.detect(img)
-        return faces is not None and len(faces) > 0
-    except Exception as e:
-        print(f"[face_rec] YuNet face detection unavailable ({e}); falling back to Haar cascade.")
-        return detect_face(img) is not None
+FACE_COSINE_THRESHOLD = float(getattr(config, "FACE_COSINE_THRESHOLD", 0.363))
+FACE_ID_MARGIN = float(getattr(config, "FACE_ID_MARGIN", 0.06))
 
 
-def detect_face(img) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
-    """Detect a single face trying multiple rotations (0, 90 CW, 90 CCW, 180).
-    
-    Returns (upright_img, (x, y, w, h)) of the largest face, or None if no face is found.
-    Input img is BGR color image.
-    """
-    if _face_cascade is None:
-        return None
-        
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    
-    # 1. Try 0 degrees
-    faces = _face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
-    if len(faces) > 0:
-        largest = max(faces, key=lambda r: r[2] * r[3])
-        return img, tuple(map(int, largest))
-        
-    # 2. Try 90 degrees CW
-    gray_90cw = cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE)
-    faces = _face_cascade.detectMultiScale(gray_90cw, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
-    if len(faces) > 0:
-        largest = max(faces, key=lambda r: r[2] * r[3])
-        img_90cw = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
-        return img_90cw, tuple(map(int, largest))
-        
-    # 3. Try 90 degrees CCW
-    gray_90ccw = cv2.rotate(gray, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    faces = _face_cascade.detectMultiScale(gray_90ccw, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
-    if len(faces) > 0:
-        largest = max(faces, key=lambda r: r[2] * r[3])
-        img_90ccw = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        return img_90ccw, tuple(map(int, largest))
-        
-    # 4. Try 180 degrees
-    gray_180 = cv2.rotate(gray, cv2.ROTATE_180)
-    faces = _face_cascade.detectMultiScale(gray_180, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
-    if len(faces) > 0:
-        largest = max(faces, key=lambda r: r[2] * r[3])
-        img_180 = cv2.rotate(img, cv2.ROTATE_180)
-        return img_180, tuple(map(int, largest))
-        
+@dataclass(frozen=True)
+class FaceMatch:
+    name: str | None
+    score: float
+    runner_up_name: str | None
+    runner_up_score: float | None
+    margin: float | None
+    bbox: tuple[int, int, int, int]
+    det_score: float
+    accepted: bool
+    reason: str
+    embedder: str
+
+
+def _resolve_sface_path() -> pathlib.Path:
+    """Prefer the bundled repo SFace ONNX; fall back to USER_DATA_DIR/models."""
+    if _BUNDLED_SFACE_PATH.exists():
+        return _BUNDLED_SFACE_PATH
+    if SFACE_MODEL_PATH.exists():
+        return SFACE_MODEL_PATH
+    return MODEL_DIR / "face_recognition_sface_2021dec.onnx"
+
+
+def _resolve_custom_onnx_path(embedder_key: str) -> pathlib.Path | None:
+    explicit = getattr(config, "FACE_EMBEDDER_MODEL_PATH", "").strip()
+    if explicit:
+        p = pathlib.Path(explicit).expanduser()
+        return p if p.exists() else None
+    if embedder_key == "edgeface_s":
+        for candidate in (
+            _REPO_DIR / "models" / "edgeface_s_gamma_05.onnx",
+            MODEL_DIR / "edgeface_s_gamma_05.onnx",
+            _REPO_DIR / "models" / "edgeface_s.onnx",
+            MODEL_DIR / "edgeface_s.onnx",
+        ):
+            if candidate.exists():
+                return candidate
     return None
 
-def _get_embedding(face_img) -> np.ndarray | None:
-    """Generate 128-D embedding from BGR face image using FaceRecognizerSF."""
+
+def active_embedder_name() -> str:
+    """Return the active embedder backend key ('sface' or configured ONNX model)."""
+    requested = (getattr(config, "FACE_EMBEDDER", "sface") or "sface").strip().lower()
+    if requested in ("", "sface"):
+        return "sface"
+    path = _resolve_custom_onnx_path(requested)
+    if path is not None:
+        return requested
+    return "sface"
+
+
+def ensure_model_exists() -> pathlib.Path:
+    """Return a readable SFace ONNX path, downloading atomically only if missing."""
+    target = _resolve_sface_path()
+    if target.exists():
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[face_rec] Downloading SFace face recognition model from {SFACE_MODEL_URL}...")
+    fd, tmp_name = tempfile.mkstemp(prefix=".sface_", suffix=".onnx.tmp", dir=str(target.parent))
+    tmp_path = pathlib.Path(tmp_name)
     try:
-        rec = _get_recognizer()
-        resized = cv2.resize(face_img, (112, 112))
-        embedding = rec.feature(resized)[0]
-        return embedding
+        os.close(fd)
+        response = requests.get(SFACE_MODEL_URL, stream=True, timeout=30)
+        response.raise_for_status()
+        with tmp_path.open("wb") as f:
+            for chunk in response.iter_content(chunk_size=8192):
+                if chunk:
+                    f.write(chunk)
+        os.replace(tmp_path, target)
+        print(f"[face_rec] SFace model downloaded to {target}.")
+        return target
     except Exception as e:
-        print(f"[face_rec] Failed to extract embedding: {e}")
+        print(f"[face_rec] Failed to download SFace model: {e}")
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def _get_sface_recognizer():
+    """Lazily load and cache the OpenCV SFace FaceRecognizerSF. Caller holds _recognizer_lock."""
+    global _sface_recognizer
+    if _sface_recognizer is None:
+        model_path = ensure_model_exists()
+        _sface_recognizer = cv2.FaceRecognizerSF.create(str(model_path), "")
+    return _sface_recognizer
+
+
+def _get_onnx_embedder(model_path: pathlib.Path):
+    """Lazily load an optional 112x112 ArcFace ONNX embedder on shared onnxruntime.
+
+    Caller holds _recognizer_lock.
+    """
+    global _onnx_embedder, _onnx_embedder_path
+    resolved = str(model_path.resolve())
+    if _onnx_embedder is not None and _onnx_embedder_path == resolved:
+        return _onnx_embedder
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 2
+    opts.inter_op_num_threads = 1
+    opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    opts.log_severity_level = 3
+    _onnx_embedder = ort.InferenceSession(resolved, sess_options=opts, providers=["CPUExecutionProvider"])
+    _onnx_embedder_path = resolved
+    print(f"[face_rec] Loaded ONNX face embedder from {model_path.name}.")
+    return _onnx_embedder
+
+
+def _get_yunet(score_threshold: float):
+    """Lazily load YuNet and apply score_threshold on every call. Caller holds _yunet_lock."""
+    global _yunet
+    if _yunet is None:
+        if not _YUNET_MODEL_PATH.exists():
+            raise FileNotFoundError(f"YuNet model missing at {_YUNET_MODEL_PATH}")
+        _yunet = cv2.FaceDetectorYN.create(str(_YUNET_MODEL_PATH), "", (320, 320), float(score_threshold))
+    if hasattr(_yunet, "setScoreThreshold"):
+        _yunet.setScoreThreshold(float(score_threshold))
+    return _yunet
+
+
+def detect_faces(img, score_threshold: float = 0.6) -> list[np.ndarray]:
+    """Detect all faces in BGR `img` using YuNet, sorted largest-area first.
+
+    Each returned row is the 15-float YuNet detection vector:
+      [x, y, w, h, right_eye_x, right_eye_y, left_eye_x, left_eye_y,
+       nose_x, nose_y, right_mouth_x, right_mouth_y, left_mouth_x, left_mouth_y, score].
+    """
+    if img is None or getattr(img, "size", 0) == 0:
+        return []
+    h, w = img.shape[:2]
+    if h < 16 or w < 16:
+        return []
+    try:
+        with _yunet_lock:
+            det = _get_yunet(score_threshold)
+            det.setInputSize((w, h))
+            _, faces = det.detect(img)
+        if faces is None or len(faces) == 0:
+            return []
+        rows = [np.asarray(row, dtype=np.float32) for row in faces if float(row[2]) > 0 and float(row[3]) > 0]
+        rows.sort(key=lambda r: float(r[2] * r[3]), reverse=True)
+        return rows
+    except Exception as e:
+        print(f"[face_rec] YuNet face detection error: {e}")
+        return []
+
+
+def face_present(img, score_threshold: float = 0.6) -> bool:
+    """True if YuNet detects any face in `img` above `score_threshold`."""
+    return len(detect_faces(img, score_threshold=score_threshold)) > 0
+
+
+def _bbox_from_row(img, face_row: np.ndarray) -> tuple[int, int, int, int]:
+    h, w = img.shape[:2]
+    x = max(0, min(w - 1, int(round(float(face_row[0])))))
+    y = max(0, min(h - 1, int(round(float(face_row[1])))))
+    bw = max(1, min(w - x, int(round(float(face_row[2])))))
+    bh = max(1, min(h - y, int(round(float(face_row[3])))))
+    return (x, y, bw, bh)
+
+
+def detect_face(img, score_threshold: float = 0.6) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
+    """Detect the largest face in BGR `img` using YuNet.
+
+    Backward-compatible signature returning `(img, (x, y, w, h))` or None.
+    """
+    faces = detect_faces(img, score_threshold=score_threshold)
+    if not faces:
+        return None
+    return img, _bbox_from_row(img, faces[0])
+
+
+def align_face(img, face_row: np.ndarray) -> np.ndarray | None:
+    """Single-pass 4-DoF similarity warp to canonical 112x112 BGR ArcFace template."""
+    if img is None or face_row is None:
+        return None
+    row = np.asarray(face_row, dtype=np.float32).ravel()
+    if row.size < 14:
+        return None
+    requested = active_embedder_name()
+    try:
+        if requested == "sface":
+            with _recognizer_lock:
+                rec = _get_sface_recognizer()
+                return rec.alignCrop(img, row)
+        # Pure OpenCV 4-DoF Umeyama similarity transform — avoids loading 37 MB SFace
+        # weights when an alternative ONNX embedder is active.
+        src = row[4:14].reshape(5, 2)
+        M, _ = cv2.estimateAffinePartial2D(src, _ARCFACE_DST_112, method=cv2.LMEDS)
+        if M is None:
+            return None
+        return cv2.warpAffine(img, M, (112, 112), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+    except Exception as e:
+        print(f"[face_rec] Face alignment error: {e}")
         return None
 
-def train() -> str:
-    """Extract embeddings from all face images in FACES_DIR and save them.
 
-    Returns a status message.
-    """
-    global _embeddings_db
+def assess_face_quality(
+    img,
+    face_row: np.ndarray,
+    *,
+    min_iod: float = 18.0,
+    min_sharpness: float = 20.0,
+    min_brightness: float = 25.0,
+    max_brightness: float = 240.0,
+) -> tuple[bool, dict]:
+    """Lightweight heuristic quality gate (IOD, YuNet score, sharpness, brightness)."""
+    row = np.asarray(face_row, dtype=np.float32).ravel()
+    iod = float(np.hypot(row[6] - row[4], row[7] - row[5])) if row.size >= 8 else 0.0
+    det_score = float(row[14]) if row.size >= 15 else 0.0
+    aligned = align_face(img, row)
+    if aligned is None:
+        return False, {"reason": "align_failed", "iod": round(iod, 1), "det_score": round(det_score, 3)}
+    gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    brightness = float(np.mean(gray))
+
+    reason = "ok"
+    if iod < min_iod:
+        reason = "face_too_small"
+    elif sharpness < min_sharpness:
+        reason = "too_blurry"
+    elif brightness < min_brightness:
+        reason = "too_dark"
+    elif brightness > max_brightness:
+        reason = "overexposed"
+
+    metrics = {
+        "reason": reason,
+        "iod": round(iod, 1),
+        "sharpness": round(sharpness, 1),
+        "brightness": round(brightness, 1),
+        "det_score": round(det_score, 3),
+    }
+    return reason == "ok", metrics
+
+
+def _l2_normalize(vec: np.ndarray) -> np.ndarray | None:
+    arr = np.asarray(vec, dtype=np.float32).ravel()
+    norm = float(np.linalg.norm(arr))
+    if norm <= 0.0 or not np.isfinite(norm):
+        return None
+    return (arr / norm).astype(np.float32)
+
+
+def _get_embedding(aligned_bgr_112: np.ndarray) -> tuple[np.ndarray | None, str]:
+    """Extract an L2-normalized face embedding from an aligned 112x112 BGR crop."""
+    global _onnx_fallback_warned
+    if aligned_bgr_112 is None or getattr(aligned_bgr_112, "size", 0) == 0:
+        return None, "sface"
+    crop = aligned_bgr_112
+    if crop.shape[0] != 112 or crop.shape[1] != 112:
+        crop = cv2.resize(crop, (112, 112))
+
+    requested = (getattr(config, "FACE_EMBEDDER", "sface") or "sface").strip().lower()
+    if requested not in ("", "sface"):
+        model_path = _resolve_custom_onnx_path(requested)
+        if model_path is not None:
+            try:
+                rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32)
+                inp = ((rgb / 255.0) - 0.5) / 0.5
+                blob = np.transpose(inp, (2, 0, 1))[None, ...]  # (1, 3, 112, 112)
+                with _recognizer_lock:
+                    sess = _get_onnx_embedder(model_path)
+                    input_name = sess.get_inputs()[0].name
+                    raw = sess.run(None, {input_name: blob})[0][0]
+                return _l2_normalize(raw), requested
+            except Exception as e:
+                if not _onnx_fallback_warned:
+                    _onnx_fallback_warned = True
+                    print(f"[face_rec] Custom embedder '{requested}' failed ({e}); falling back to SFace.")
+        elif not _onnx_fallback_warned:
+            _onnx_fallback_warned = True
+            print(f"[face_rec] Configured FACE_EMBEDDER='{requested}' model file not found; falling back to SFace.")
+
+    try:
+        with _recognizer_lock:
+            rec = _get_sface_recognizer()
+            raw = rec.feature(crop)[0]
+        return _l2_normalize(raw), "sface"
+    except Exception as e:
+        print(f"[face_rec] Failed to extract SFace embedding: {e}")
+        return None, "sface"
+
+
+def _atomic_save_model(payload: dict) -> None:
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".face_model_", suffix=".pkl.tmp", dir=str(MODEL_PATH.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            pickle.dump(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, MODEL_PATH)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def _has_enrollment_images() -> bool:
     if not FACES_DIR.exists():
-        FACES_DIR.mkdir(parents=True, exist_ok=True)
-
-    db: dict[str, list[np.ndarray]] = {}
-
-    # Read each directory under FACES_DIR
-    for name in sorted(os.listdir(FACES_DIR)):
-        dir_path = FACES_DIR / name
-        if not dir_path.is_dir() or name == "Negative":
+        return False
+    for entry in FACES_DIR.iterdir():
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name == "Negative":
             continue
-        
-        embeddings = []
-        # Load images from this folder
-        for file in os.listdir(dir_path):
-            if file.lower().endswith((".jpg", ".jpeg", ".png")):
-                img_path = dir_path / file
+        for f in entry.iterdir():
+            if f.suffix.lower() in (".jpg", ".jpeg", ".png"):
+                return True
+    return False
+
+
+def _trigger_background_retrain(reason: str) -> None:
+    global _retrain_in_progress
+    with _db_lock:
+        if _retrain_in_progress:
+            return
+        _retrain_in_progress = True
+
+    def _worker():
+        global _retrain_in_progress
+        try:
+            print(f"[face_rec] Background retrain started ({reason}).")
+            msg = train()
+            print(f"[face_rec] Background retrain finished: {msg}")
+        except Exception as e:
+            print(f"[face_rec] Background retrain error: {e}")
+        finally:
+            with _db_lock:
+                _retrain_in_progress = False
+
+    threading.Thread(target=_worker, daemon=True, name="face-retrain").start()
+
+
+def load_model(allow_background_retrain: bool = True) -> bool:
+    """Load trained face embeddings from disk. Returns True on success.
+
+    If the model file is stale (old version or switched FACE_EMBEDDER) or corrupt,
+    kicks off a background retrain from raw enrollment photos rather than blocking
+    startup/import.
+    """
+    global _embeddings_db, _loaded_embedder, _retrain_attempted
+    with _db_lock:
+        if not MODEL_PATH.exists():
+            _embeddings_db = {}
+            _loaded_embedder = None
+            return False
+        try:
+            with MODEL_PATH.open("rb") as f:
+                saved = pickle.load(f)
+        except Exception as e:
+            print(f"[face_rec] Failed to load model ({e}).")
+            _embeddings_db = {}
+            _loaded_embedder = None
+            if allow_background_retrain and not _retrain_attempted and _has_enrollment_images():
+                _retrain_attempted = True
+                _trigger_background_retrain("corrupt model file")
+            return False
+
+        want_embedder = active_embedder_name()
+        if (
+            isinstance(saved, dict)
+            and saved.get("model_version") == MODEL_VERSION
+            and saved.get("embedder") == want_embedder
+            and isinstance(saved.get("profiles"), dict)
+        ):
+            normalized: dict[str, list[np.ndarray]] = {}
+            for name, vecs in saved["profiles"].items():
+                clean = [v for v in (_l2_normalize(x) for x in vecs) if v is not None]
+                if clean:
+                    normalized[name] = clean
+            _embeddings_db = normalized
+            _loaded_embedder = want_embedder
+            print(
+                f"[face_rec] Loaded biometric database ({want_embedder}) with "
+                f"{len(_embeddings_db)} profile(s): {list(_embeddings_db.keys())}"
+            )
+            return bool(_embeddings_db)
+
+        # Legacy unversioned dict or switched embedder backend.
+        _embeddings_db = {}
+        _loaded_embedder = None
+        if allow_background_retrain and not _retrain_attempted and _has_enrollment_images():
+            _retrain_attempted = True
+            _trigger_background_retrain(
+                f"model version/embedder mismatch (want v{MODEL_VERSION}/{want_embedder})"
+            )
+        return False
+
+
+def _recover_interrupted_swap(root: pathlib.Path) -> None:
+    """Restore `.backup_<name>_*` if power dropped between rename-out and rename-in."""
+    if not root.exists():
+        return
+    try:
+        for entry in sorted(root.iterdir()):
+            if not entry.is_dir() or not entry.name.startswith(".backup_"):
+                continue
+            rest = entry.name[len(".backup_"):]
+            if "_" not in rest:
+                continue
+            orig_name = rest.rsplit("_", 1)[0]
+            if not orig_name:
+                continue
+            target = root / orig_name
+            if not target.exists():
+                try:
+                    entry.rename(target)
+                    print(f"[face_rec] Recovered interrupted backup for '{orig_name}'.")
+                except Exception as e:
+                    print(f"[face_rec] Could not recover backup {entry.name}: {e}")
+    except OSError:
+        pass
+
+
+def _disk_profile_names() -> list[str]:
+    _recover_interrupted_swap(FACES_DIR)
+    if not FACES_DIR.exists():
+        return []
+    names: list[str] = []
+    for entry in sorted(FACES_DIR.iterdir(), key=lambda p: p.name.lower()):
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name == "Negative":
+            continue
+        if any(f.suffix.lower() in (".jpg", ".jpeg", ".png") for f in entry.iterdir() if f.is_file()):
+            names.append(entry.name)
+    return names
+
+
+def has_profiles() -> bool:
+    with _db_lock:
+        if _embeddings_db:
+            return True
+    if MODEL_PATH.exists() and load_model(allow_background_retrain=False):
+        return True
+    return bool(_disk_profile_names())
+
+
+def enrolled_names() -> list[str]:
+    """Return enrolled face profile names (from loaded model, disk pickle, or FACES_DIR)."""
+    names_by_low: dict[str, str] = {}
+    with _db_lock:
+        for n in _embeddings_db.keys():
+            names_by_low.setdefault(n.lower(), n)
+    if not names_by_low and MODEL_PATH.exists():
+        if load_model(allow_background_retrain=False):
+            with _db_lock:
+                for n in _embeddings_db.keys():
+                    names_by_low.setdefault(n.lower(), n)
+    for n in _disk_profile_names():
+        names_by_low.setdefault(n.lower(), n)
+    return sorted(names_by_low.values())
+
+
+def has_profile(name: str) -> bool:
+    low = (name or "").strip().lower()
+    if not low:
+        return False
+    return any(n.lower() == low for n in enrolled_names())
+
+
+def train() -> str:
+    """Extract 5-point aligned embeddings from all profile directories in FACES_DIR.
+
+    Serialized by `_train_lock` so a boot-time background retrain cannot race a
+    purge or fresh enrollment and resurrect deleted profiles. If 0 profiles remain,
+    clears both RAM cache and face_model.pkl.
+    """
+    global _embeddings_db, _loaded_embedder
+    with _train_lock:
+        if not FACES_DIR.exists():
+            FACES_DIR.mkdir(parents=True, exist_ok=True)
+        _recover_interrupted_swap(FACES_DIR)
+
+        db: dict[str, list[np.ndarray]] = {}
+        canonical_by_low: dict[str, str] = {}
+        target_embedder: str | None = None
+        target_dim: int | None = None
+        skipped_unaligned = 0
+
+        for entry in sorted(FACES_DIR.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir() or entry.name.startswith(".") or entry.name == "Negative":
+                continue
+
+            canonical = config.canonical_identity_name(entry.name, search_dirs=[FACES_DIR]) or entry.name
+            low = canonical.lower()
+            canonical = canonical_by_low.setdefault(low, canonical)
+
+            embeddings = db.setdefault(canonical, [])
+            for img_path in sorted(entry.iterdir()):
+                if img_path.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                    continue
                 img = cv2.imread(str(img_path))
                 if img is None:
                     continue
-                
-                # If image is not 112x112, it might be a raw uncropped photo.
-                # Try to crop it if so.
-                if img.shape[0] != 112 or img.shape[1] != 112:
-                    res = detect_face(img)
-                    if res:
-                        rotated_img, face_rect = res
-                        x, y_coord, w, h = face_rect
-                        cropped = rotated_img[y_coord : y_coord + h, x : x + w]
-                    else:
-                        cropped = img
+
+                h, w = img.shape[:2]
+                faces = detect_faces(img, score_threshold=0.5)
+                if faces:
+                    aligned = align_face(img, faces[0])
+                elif h == 112 and w == 112:
+                    # Backward compatibility for legacy pre-cropped 112x112 enrollment images.
+                    aligned = img
                 else:
-                    cropped = img
-                
-                emb = _get_embedding(cropped)
-                if emb is not None:
-                    embeddings.append(emb)
+                    skipped_unaligned += 1
+                    print(f"[face_rec] Skipping {entry.name}/{img_path.name}: no face detected by YuNet.")
+                    continue
 
-        if embeddings:
-            db[name] = embeddings
+                if aligned is None:
+                    skipped_unaligned += 1
+                    continue
 
-    if not db:
-        return "No face images found in the database. Visage training aborted."
+                emb, used_embedder = _get_embedding(aligned)
+                if emb is None:
+                    continue
+                # Never mix embeddings of incompatible embedders/dimensions in one gallery.
+                if target_embedder is None:
+                    target_embedder = used_embedder
+                    target_dim = emb.size
+                elif used_embedder != target_embedder or emb.size != target_dim:
+                    print(
+                        f"[face_rec] Skipping {entry.name}/{img_path.name}: incompatible embedding "
+                        f"({used_embedder}/{emb.size}d != {target_embedder}/{target_dim}d)."
+                    )
+                    skipped_unaligned += 1
+                    continue
+                embeddings.append(emb)
 
-    try:
-        with MODEL_PATH.open("wb") as f:
-            pickle.dump(db, f)
-        
-        # Refresh cache
-        _embeddings_db = db
-        return f"Successfully trained biometric database with {len(db)} classes (profiles: {list(db.keys())})."
-    except Exception as e:
-        return f"Training failed: {e}"
+        # Drop empty profiles
+        db = {k: v for k, v in db.items() if v}
+
+        if not db:
+            with _db_lock:
+                _embeddings_db = {}
+                _loaded_embedder = None
+                try:
+                    MODEL_PATH.unlink(missing_ok=True)
+                except Exception as e:
+                    print(f"[face_rec] Could not remove empty face model: {e}")
+            return "No face images found in the database. Biometric face store cleared."
+
+        final_embedder = target_embedder or active_embedder_name()
+        payload = {
+            "model_version": MODEL_VERSION,
+            "embedder": final_embedder,
+            "profiles": db,
+        }
+        try:
+            _atomic_save_model(payload)
+            with _db_lock:
+                _embeddings_db = db
+                _loaded_embedder = final_embedder
+            counts = ", ".join(f"{k}:{len(v)}" for k, v in db.items())
+            extra = f" (skipped {skipped_unaligned} frame(s) with no detectable face)" if skipped_unaligned else ""
+            return f"Successfully trained biometric database ({final_embedder}) with {len(db)} profile(s) [{counts}]{extra}."
+        except Exception as e:
+            return f"Training failed: {e}"
+
 
 def _cosine(a, b) -> float:
     a = np.asarray(a, dtype=np.float32).ravel()
     b = np.asarray(b, dtype=np.float32).ravel()
+    if a.shape != b.shape or a.size == 0:
+        return -1.0
     denom = float(np.linalg.norm(a) * np.linalg.norm(b))
     return float(np.dot(a, b) / denom) if denom > 0 else -1.0
 
 
-def recognize(frame) -> str | None:
-    """Analyze a frame. If a trained face is recognized with high confidence, return their name.
+def _score_profile(vectors: list[np.ndarray], probe: np.ndarray) -> float:
+    """Outlier-resistant gallery match score: mean of top-2 cosines when >=3 templates exist."""
+    sims = sorted((_cosine(v, probe) for v in vectors), reverse=True)
+    if not sims:
+        return -1.0
+    if len(sims) >= 3:
+        return float((sims[0] + sims[1]) / 2.0)
+    return float(sims[0])
 
-    Otherwise, returns None.
+
+def _match_embedding(
+    embedding: np.ndarray,
+    db_snapshot: dict[str, list[np.ndarray]],
+    bbox: tuple[int, int, int, int],
+    det_score: float,
+    embedder: str,
+) -> FaceMatch:
+    threshold = float(getattr(config, "FACE_COSINE_THRESHOLD", FACE_COSINE_THRESHOLD))
+    margin_req = float(getattr(config, "FACE_ID_MARGIN", FACE_ID_MARGIN))
+
+    ranked = sorted(
+        ((name, _score_profile(vecs, embedding)) for name, vecs in db_snapshot.items() if name != "Unknown"),
+        key=lambda t: t[1],
+        reverse=True,
+    )
+    if not ranked:
+        return FaceMatch(None, -1.0, None, None, None, bbox, det_score, False, "no_profiles", embedder)
+
+    best_name, best_score = ranked[0]
+    runner_name = ranked[1][0] if len(ranked) > 1 else None
+    runner_score = ranked[1][1] if len(ranked) > 1 else None
+    margin = (best_score - runner_score) if runner_score is not None else None
+
+    if best_score < threshold:
+        return FaceMatch(
+            None, best_score, runner_name, runner_score, margin, bbox, det_score,
+            False, f"below_threshold({best_name}:{best_score:.3f}<{threshold:.3f})", embedder
+        )
+    if margin is not None and margin < margin_req:
+        return FaceMatch(
+            None, best_score, runner_name, runner_score, margin, bbox, det_score,
+            False, f"low_margin({best_name}:{best_score:.3f} vs {runner_name}:{runner_score:.3f})", embedder
+        )
+    return FaceMatch(
+        best_name, best_score, runner_name, runner_score, margin, bbox, det_score,
+        True, "match", embedder
+    )
+
+
+def recognize_all(frame, score_threshold: float = 0.6) -> tuple[list[FaceMatch], bool]:
+    """Detect and match all visible faces in BGR `frame`.
+
+    Returns `(matches, face_found)` using a single YuNet pass.
     """
-    global _embeddings_db
-    if not _embeddings_db:
-        # Try loading if not cached
-        if not load_model():
-            return None
+    with _db_lock:
+        db_snapshot = {k: list(v) for k, v in _embeddings_db.items()}
+    if not db_snapshot and MODEL_PATH.exists():
+        if load_model():
+            with _db_lock:
+                db_snapshot = {k: list(v) for k, v in _embeddings_db.items()}
 
+    faces = detect_faces(frame, score_threshold=score_threshold)
+    if not faces:
+        return [], False
+
+    if not db_snapshot:
+        matches = [
+            FaceMatch(None, -1.0, None, None, None, _bbox_from_row(frame, f), float(f[14]), False, "no_profiles", active_embedder_name())
+            for f in faces
+        ]
+        return matches, True
+
+    results: list[FaceMatch] = []
+    for row in faces:
+        bbox = _bbox_from_row(frame, row)
+        det_score = float(row[14])
+        aligned = align_face(frame, row)
+        if aligned is None:
+            results.append(FaceMatch(None, -1.0, None, None, None, bbox, det_score, False, "align_failed", active_embedder_name()))
+            continue
+        emb, used_emb = _get_embedding(aligned)
+        if emb is None:
+            results.append(FaceMatch(None, -1.0, None, None, None, bbox, det_score, False, "embed_failed", used_emb))
+            continue
+        m = _match_embedding(emb, db_snapshot, bbox, det_score, used_emb)
+        if m.accepted:
+            margin_str = f", margin={m.margin:.3f} vs {m.runner_up_name}" if m.margin is not None else ""
+            print(f"[face_rec] Match: {m.name} (score={m.score:.3f}{margin_str}, det={m.det_score:.2f}, {m.embedder})")
+        else:
+            print(f"[face_rec] No match: {m.reason} (det={m.det_score:.2f}, {m.embedder})")
+        results.append(m)
+    return results, True
+
+
+def recognize_detailed(frame, score_threshold: float = 0.6) -> tuple[FaceMatch | None, bool]:
+    """Detect faces and return the best accepted match (or largest face's result) plus face_found."""
+    matches, face_found = recognize_all(frame, score_threshold=score_threshold)
+    if not matches:
+        return None, face_found
+    accepted = [m for m in matches if m.accepted]
+    if accepted:
+        best = max(accepted, key=lambda m: m.score)
+        return best, True
+    return matches[0], True
+
+
+def recognize(frame) -> str | None:
+    """Analyze a frame and return the highest-confidence recognized profile name, or None."""
     try:
-        res = detect_face(frame)
-        if not res:
-            return None
-
-        # Crop and preprocess face
-        rotated_frame, face_rect = res
-        x, y_coord, w, h = face_rect
-        cropped = rotated_frame[y_coord : y_coord + h, x : x + w]
-        
-        embedding = _get_embedding(cropped)
-        if embedding is None:
-            return None
-
-        best_name = None
-        best_score = -1.0
-
-        # Compare with all registered embeddings by cosine similarity in [-1, 1].
-        # FaceRecognizerSF.feature() is NOT L2-normalised, so a raw dot product is not
-        # a cosine and the 0.363 threshold below would be meaningless. Normalise both.
-        for name, vectors in _embeddings_db.items():
-            for v in vectors:
-                score = _cosine(v, embedding)
-                if score > best_score:
-                    best_score = score
-                    best_name = name
-
-        # SFace cosine similarity threshold is 0.363
-        threshold = 0.363
-        if best_score < threshold or best_name == "Unknown":
-            print(f"[face_rec] Recognized face as '{best_name}' with score {best_score:.3f} (below threshold {threshold})")
-            return None
-
-        print(f"[face_rec] Match detected: {best_name} (score {best_score:.3f})")
-        return best_name
+        match, _ = recognize_detailed(frame)
+        return match.name if (match and match.accepted) else None
     except Exception as e:
         print(f"[face_rec] Recognition error: {e}")
         return None
 
-# Load the model on module import
-load_model()
+
+# Load cached model on module import (never blocks startup with synchronous retraining)
+load_model(allow_background_retrain=True)

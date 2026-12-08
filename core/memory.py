@@ -9,13 +9,13 @@ from core import db
 
 _EXTRACT_SYSTEM = """\
 You are a memory extraction system for an AI assistant. \
-Given a single conversation exchange plus the facts already known, extract any NEW facts worth remembering long-term about the user or people they mention. \
+Given a single conversation exchange (with speaker attribution) plus the facts already known, extract any NEW facts worth remembering long-term about the speaker or people they mention. \
 Include: names, locations (home, work, city), relationships, occupations, hobbies, preferences, pets, important possessions. \
 Do NOT include transient information (current questions, today's weather, etc.). \
 Do NOT repeat a fact that is already known unless the exchange CORRECTS it. \
-Some attributes are single-valued: the user has exactly ONE name and ONE home address. \
-If the exchange reveals or corrects such an attribute and it conflicts with an already-known fact, \
-you MUST copy the outdated fact(s) verbatim into "replaces" so they are deleted. \
+IMPORTANT SPEAKER ATTRIBUTION RULE: Pay strict attention to who is speaking. \
+If the speaker is a guest or Unknown/Unregistered (NOT the owner), attribute any facts about them explicitly by name (e.g. "Alex lives in Seattle") or skip if unknown, and NEVER put owner facts into "replaces". \
+Only when the OWNER speaks may single-valued owner attributes (name, home address) supersede outdated facts via "replaces". \
 Return a JSON array of objects, each {"fact": "<short fact string>", "replaces": ["<exact existing fact to delete>", ...]}. \
 Use an empty "replaces" list for a purely additive fact. \
 Return [] if nothing new or memorable was said. \
@@ -83,16 +83,28 @@ def facts_prompt(facts: list[str]) -> str:
     lines = "\n".join(f"- {f}" for f in facts)
     return f"\n\nKNOWN FACTS ABOUT THE USER AND THEIR WORLD:\n{lines}\nRefer to these naturally when relevant."
 
-def extract_and_store(user_text: str, assistant_text: str, personality: str | None = None) -> None:
+def extract_and_store(
+    user_text: str,
+    assistant_text: str,
+    personality: str | None = None,
+    *,
+    speaker_name: str | None = None,
+    is_owner: bool = True,
+) -> None:
     """Extract memorable facts from one exchange and merge into memory. Runs in background."""
     p = personality or config.get_personality_key()
     try:
         existing = load(personality=p)
         existing_block = "\n".join(f"- {f}" for f in existing) or "(none yet)"
+        speaker_desc = (
+            f"{speaker_name} (OWNER)" if (speaker_name and is_owner)
+            else f"{speaker_name} (GUEST - NOT OWNER)" if speaker_name
+            else "Unknown/Unregistered (NOT OWNER)"
+        )
         raw = _llm.simple(
             _EXTRACT_SYSTEM,
             f"Already known facts:\n{existing_block}\n\n"
-            f"New exchange:\nUser said: {user_text}\nAssistant replied: {assistant_text}",
+            f"New exchange:\nSpeaker: {speaker_desc}\nUser said: {user_text}\nAssistant replied: {assistant_text}",
             max_tokens=400,
         ).strip()
         
@@ -111,7 +123,9 @@ def extract_and_store(user_text: str, assistant_text: str, personality: str | No
             if isinstance(it, str):
                 new_items.append((it, []))
             elif isinstance(it, dict) and isinstance(it.get("fact"), str):
-                replaces = [r for r in (it.get("replaces") or []) if isinstance(r, str)]
+                # Hard guardrail in code: guests and unknown speakers can NEVER delete
+                # or overwrite existing facts via "replaces".
+                replaces = [r for r in (it.get("replaces") or []) if isinstance(r, str)] if is_owner else []
                 new_items.append((it["fact"], replaces))
         
         if not new_items:
@@ -143,21 +157,28 @@ def extract_and_store(user_text: str, assistant_text: str, personality: str | No
 # Memory extraction costs a Claude call, so skip exchanges that can't contain a
 # personal fact, and run extractions one at a time on a single worker thread.
 _MIN_WORDS_FOR_EXTRACTION = 4
-_extract_queue: "queue.Queue[tuple[str, str, str]]" = queue.Queue(maxsize=8)
+_extract_queue: "queue.Queue[tuple[str, str, str, str | None, bool]]" = queue.Queue(maxsize=8)
 _worker_started = False
 _worker_lock = threading.Lock()
 
 
 def _extract_worker() -> None:
     while True:
-        user_text, assistant_text, p = _extract_queue.get()
+        user_text, assistant_text, p, speaker_name, is_owner = _extract_queue.get()
         try:
-            extract_and_store(user_text, assistant_text, p)
+            extract_and_store(user_text, assistant_text, p, speaker_name=speaker_name, is_owner=is_owner)
         finally:
             _extract_queue.task_done()
 
 
-def store_in_background(user_text: str, assistant_text: str, personality: str | None = None) -> None:
+def store_in_background(
+    user_text: str,
+    assistant_text: str,
+    personality: str | None = None,
+    *,
+    speaker_name: str | None = None,
+    is_owner: bool = True,
+) -> None:
     global _worker_started
     if len(user_text.split()) < _MIN_WORDS_FOR_EXTRACTION or not assistant_text.strip():
         return
@@ -167,7 +188,7 @@ def store_in_background(user_text: str, assistant_text: str, personality: str | 
             threading.Thread(target=_extract_worker, daemon=True, name="memory-extract").start()
             _worker_started = True
     try:
-        _extract_queue.put_nowait((user_text, assistant_text, p))
+        _extract_queue.put_nowait((user_text, assistant_text, p, speaker_name, bool(is_owner)))
     except queue.Full:
         print("[memory] Extraction backlog full — skipping this exchange.")
 

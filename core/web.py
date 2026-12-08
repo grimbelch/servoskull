@@ -63,6 +63,11 @@ _auth_lock = threading.Lock()
 _access_code: str | None = None
 _access_code_expires = 0.0
 _access_code_failures = 0
+_confirm_code: str | None = None
+_confirm_code_expires = 0.0
+_confirm_code_failures = 0
+CONFIRM_CODE_TTL = 60.0
+CONFIRM_CODE_MAX_TRIES = 3
 _sessions: dict[str, float] | None = None   # sha256(session key) -> created (epoch s)
 _login_failures: collections.deque = collections.deque()
 _LOGIN_FAILURE_WINDOW = 300.0
@@ -99,6 +104,120 @@ def _check_access_code(candidate: str) -> bool:
             _access_code = None
             print("[web] Too many wrong sign-in codes — code destroyed; ask the skull for a new one.")
         return False
+
+
+def issue_confirm_code() -> str:
+    """Create a fresh 4-digit physical-presence confirmation code shown on the eye.
+
+    Separate from the web sign-in code so confirming a profile overwrite or purge
+    never invalidates an active sign-in code.
+    """
+    global _confirm_code, _confirm_code_expires, _confirm_code_failures
+    import secrets
+    code = f"{secrets.randbelow(10000):04d}"
+    with _auth_lock:
+        _confirm_code = code
+        _confirm_code_expires = time.time() + CONFIRM_CODE_TTL
+        _confirm_code_failures = 0
+    print("[web] Issued physical confirmation code (shown on the eye).")
+    return code
+
+
+_SINGLE_DIGITS = {
+    "zero": 0, "oh": 0,
+    "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+}
+_TEENS = {
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+_TENS = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fourty": 40,
+    "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+
+
+def _extract_code_digits(candidate: str) -> str:
+    """Extract digit characters and spoken numbers (including tens/teens like
+    'forty-seven twelve' -> '4712') from a Whisper transcript."""
+    import re
+    tokens = re.findall(r"[A-Za-z0-9]+", (candidate or "").lower())
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.isdigit():
+            out.append(tok)
+            i += 1
+        elif tok in _TENS:
+            val = _TENS[tok]
+            if i + 1 < len(tokens) and tokens[i + 1] in _SINGLE_DIGITS and _SINGLE_DIGITS[tokens[i + 1]] > 0:
+                val += _SINGLE_DIGITS[tokens[i + 1]]
+                i += 2
+            else:
+                i += 1
+            out.append(str(val))
+        elif tok in _TEENS:
+            out.append(str(_TEENS[tok]))
+            i += 1
+        elif tok in _SINGLE_DIGITS:
+            out.append(str(_SINGLE_DIGITS[tok]))
+            i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def confirm_code_remaining_tries() -> int:
+    """Remaining attempts on the live physical confirmation code (0 if none or expired)."""
+    with _auth_lock:
+        if _confirm_code is None or time.time() > _confirm_code_expires:
+            return 0
+        return max(0, CONFIRM_CODE_MAX_TRIES - _confirm_code_failures)
+
+
+def verify_confirm_code(candidate: str) -> bool:
+    """True if `candidate` matches the live 4-digit confirmation code.
+
+    Accepts exact 4-digit strings, spaced/worded dictations ('forty-seven twelve'),
+    and exact repeated dictations ('4712 4712'), while rejecting brute-force digit
+    spam (>8 non-repeating digits).
+    """
+    global _confirm_code, _confirm_code_failures
+    import hmac
+    digits = _extract_code_digits(candidate)
+    with _auth_lock:
+        if _confirm_code is None or time.time() > _confirm_code_expires:
+            _confirm_code = None
+            return False
+        code = _confirm_code
+        matched = False
+        if len(digits) >= 4:
+            # Allow exact repetitions of the same 4-digit group (e.g. "4712, 4712, 4712")
+            if len(digits) % 4 == 0 and len(digits) <= 16:
+                groups = [digits[j : j + 4] for j in range(0, len(digits), 4)]
+                if all(hmac.compare_digest(g, groups[0]) for g in groups):
+                    matched = hmac.compare_digest(groups[0], code)
+            if not matched and len(digits) <= 8:
+                matched = any(
+                    hmac.compare_digest(digits[j : j + 4], code) for j in range(len(digits) - 3)
+                )
+        if matched:
+            _confirm_code = None  # single use
+            return True
+        _confirm_code_failures += 1
+        if _confirm_code_failures >= CONFIRM_CODE_MAX_TRIES:
+            _confirm_code = None
+        return False
+
+
+def clear_confirm_code() -> None:
+    global _confirm_code, _confirm_code_expires, _confirm_code_failures
+    with _auth_lock:
+        _confirm_code = None
+        _confirm_code_expires = 0.0
+        _confirm_code_failures = 0
 
 
 def _session_hash(key: str) -> str:
@@ -390,11 +509,11 @@ def trigger_cancel() -> None:
             _cancel_event.set()
 
 
-def queue_command(text: str, speaker_name: str | None = None) -> None:
-    _command_queue.put((text, speaker_name))
+def queue_command(text: str, speaker_name: str | None = None, *, authenticated: bool = True) -> None:
+    _command_queue.put((text, speaker_name, bool(authenticated)))
     trigger_cancel()
 
-def get_queued_command() -> tuple[str, str | None] | None:
+def get_queued_command() -> tuple[str, str | None, bool] | None:
     try:
         return _command_queue.get_nowait()
     except queue.Empty:
@@ -1605,7 +1724,8 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             data = json.loads(post_data)
             cmd = data.get("command", "").strip()
             if cmd:
-                queue_command(cmd)
+                owner = config.owner_name() or "Owner"
+                queue_command(cmd, speaker_name=owner, authenticated=True)
                 self._send_json({"status": "ok", "message": f"Queued command: {cmd}"})
             else:
                 self._send_json({"status": "error", "message": "Command parameter is empty."}, 400)
@@ -1624,14 +1744,20 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             def _process_web_audio(audio_data):
                 try:
                     from core import speaker_id, transcribe
-                    speaker_name = speaker_id.identify_speaker(audio_data)
-                    print(f"[web] Identified speaker from audio upload: {speaker_name}")
+                    # Read-only voice check: phone-mic uploads must NEVER mutate the
+                    # local Pi microphone's continuity state. The web session itself
+                    # is already authenticated by the eye access code, so unrecognized
+                    # web uploads attribute to the session owner.
+                    speaker_name = speaker_id.identify_speaker(audio_data, update_continuity=False)
+                    if not speaker_name:
+                        speaker_name = config.owner_name() or "Owner"
+                    print(f"[web] Attributed web audio upload to session speaker: {speaker_name}")
                     
                     user_text = transcribe.transcribe(audio_data)
                     print(f"[web] Transcribed audio upload: {user_text}")
                     
                     if user_text.strip():
-                        queue_command(user_text, speaker_name=speaker_name)
+                        queue_command(user_text, speaker_name=speaker_name, authenticated=True)
                 except Exception as err:
                     print(f"[web] Error processing uploaded audio: {err}")
                     

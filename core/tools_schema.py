@@ -770,7 +770,7 @@ def build_tools() -> list[dict]:
     },
     {
         "name": "register_face",
-        "description": "Capture a series of facial images over 5 seconds to train or update the local face recognition database for a specific user.",
+        "description": "Capture a series of quality-gated facial images to train or update the local face recognition database for a specific user. Overwriting an existing profile requires confirming a 4-digit code shown on the eye (unless sent from the authenticated web remote).",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -784,7 +784,7 @@ def build_tools() -> list[dict]:
     },
     {
         "name": "register_voice",
-        "description": "Enrolls a speaker's voice in the local speaker identification database. Records 3 voice samples after verbal prompt chimes.",
+        "description": "Enrolls a speaker's voice in the local speaker identification database. Records 6 voice samples after verbal prompt chimes. Overwriting an existing profile requires confirming a 4-digit code shown on the eye (unless sent from the authenticated web remote).",
         "input_schema": {
             "type": "object",
             "properties": {

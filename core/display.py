@@ -2097,15 +2097,21 @@ def display_pil_image(pil_img, duration: float = 10.0, reveal: bool = False) -> 
         return False
 
 
-def show_access_code(code: str, duration: float = 60.0) -> None:
-    """Show a short sign-in code in large digits, centred on the round eye."""
+def show_access_code(
+    code: str,
+    duration: float = 60.0,
+    *,
+    header: str = "WEB REMOTE",
+    footer: str = "SIGN-IN CODE",
+) -> None:
+    """Show a short confirmation or sign-in code in large digits, centred on the round eye."""
     try:
         from PIL import Image, ImageDraw
         img = Image.new("RGB", (240, 240), (0, 0, 0))
         d = ImageDraw.Draw(img)
         d.ellipse([6, 6, 233, 233], outline=(0, 90, 35), width=2)
         label_font = _get_font(15)
-        for text, y in (("WEB REMOTE", 52), ("SIGN-IN CODE", 170)):
+        for text, y in ((header, 52), (footer, 170)):
             w = d.textlength(text, font=label_font)
             d.text(((240 - w) / 2, y), text, fill=(0, 170, 70), font=label_font)
         size = 84
