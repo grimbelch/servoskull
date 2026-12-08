@@ -567,6 +567,12 @@ PROXIMITY_XSHUT_PIN = int(os.getenv("PROXIMITY_XSHUT_PIN", "4"))
 # many seconds. Held notices (a finished print) clear when announced to someone
 # present, and are announced again when someone arrives after an absence.
 PRESENCE_WINDOW_SECS = float(_cfg("PRESENCE_WINDOW_SECS", "300"))
+# Sustained absence (s) at or beyond the calibrated empty-scene ToF baseline before
+# active speaker/face continuity is cleared (avoids clearing on brief lean-backs).
+TOF_DEPARTURE_SECS = float(_cfg("TOF_DEPARTURE_SECS", "20.0"))
+# Minimum approach delta (cm) closer than the empty-scene ToF baseline to count as
+# an arrival edge (distinguishes a seated person from a static empty chair).
+TOF_ARRIVAL_DELTA_CM = float(_cfg("TOF_ARRIVAL_DELTA_CM", "15.0"))
 
 
 # ── Eye LEDs (addressable RGBW pixels — see EYE_WIRING.md) ────────────────────────

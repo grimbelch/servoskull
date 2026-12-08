@@ -784,6 +784,12 @@ def _capture_and_observe(read, reason: str) -> None:
     if chosen_frame is None:
         chosen_frame = frames[0]
     detected_name, extra_names = _format_accepted_names(matches)
+    if detected_name and not extra_names and len(matches) == 1 and matches[0].accepted:
+        try:
+            from core import identity
+            identity.record_face_seen(detected_name)
+        except Exception:
+            pass
 
     print(f"[camera] {reason} — querying vision (biometrics: {detected_name}{f' +{extra_names}' if extra_names else ''})")
     jpeg = _encode_display_jpeg(chosen_frame, quality=75)
@@ -985,6 +991,12 @@ def capture_on_demand() -> str:
         if chosen_frame is None:
             chosen_frame = frames[0]
         detected_name, extra_names = _format_accepted_names(matches)
+        if detected_name and not extra_names and len(matches) == 1 and matches[0].accepted:
+            try:
+                from core import identity
+                identity.record_face_seen(detected_name)
+            except Exception:
+                pass
 
         jpeg = _encode_display_jpeg(chosen_frame, quality=75)
         if jpeg is None:
@@ -1181,6 +1193,11 @@ def register_face(name: str) -> str:
         swapped = False
         if backup_dir and backup_dir.exists():
             shutil.rmtree(backup_dir, ignore_errors=True)
+        try:
+            from core import db
+            db.upsert_identity(name)
+        except Exception:
+            pass
 
         poses_str = ", ".join(f"{k}:{v}" for k, v in pose_counts.items() if v)
         return (
@@ -1207,6 +1224,18 @@ def register_face(name: str) -> str:
     finally:
         config.COGITATION_SUSPENDED = False
         _display.set_targeting(False)
+
+
+def is_frame_blank(frame: Any) -> bool:
+    """True when BGR `frame` is None, empty, or too dark/uniform to inspect for faces."""
+    if frame is None or getattr(frame, "size", 0) == 0:
+        return True
+    try:
+        import cv2
+        gray = frame if getattr(frame, "ndim", 0) == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return _is_blank(gray)
+    except Exception:
+        return False
 
 
 def capture_and_identify_all() -> tuple[Any, list[Any], bool]:

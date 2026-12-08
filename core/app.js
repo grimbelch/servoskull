@@ -1419,24 +1419,38 @@ function handleRouting() {
     const termView = document.getElementById('view-terminal');
     const campView = document.getElementById('view-campaign');
     const memView = document.getElementById('view-memory');
+    const bioView = document.getElementById('view-biometrics');
 
     if (p === '/campaign' || window.location.hash === '#campaign') {
         if (termView) termView.style.display = 'none';
         if (memView) memView.style.display = 'none';
+        if (bioView) bioView.style.display = 'none';
         if (campView) campView.style.display = 'block';
         document.body.style.background = '#160e08';
+        if (typeof _bioStopPoll === 'function') _bioStopPoll();
         fetchCampaign();
     } else if (p === '/memory' || window.location.hash === '#memory') {
         if (termView) termView.style.display = 'none';
         if (campView) campView.style.display = 'none';
+        if (bioView) bioView.style.display = 'none';
         if (memView) memView.style.display = 'block';
         document.body.style.background = 'var(--bg-color, #020803)';
+        if (typeof _bioStopPoll === 'function') _bioStopPoll();
         fetchMemories();
+    } else if (p === '/biometrics' || window.location.hash === '#biometrics') {
+        if (termView) termView.style.display = 'none';
+        if (campView) campView.style.display = 'none';
+        if (memView) memView.style.display = 'none';
+        if (bioView) bioView.style.display = 'block';
+        document.body.style.background = 'var(--bg-color, #020803)';
+        if (typeof fetchBiometrics === 'function') fetchBiometrics();
     } else {
         if (termView) termView.style.display = 'block';
         if (campView) campView.style.display = 'none';
         if (memView) memView.style.display = 'none';
+        if (bioView) bioView.style.display = 'none';
         document.body.style.background = 'var(--bg-color, #020803)';
+        if (typeof _bioStopPoll === 'function') _bioStopPoll();
     }
 }
 
@@ -4205,7 +4219,7 @@ function o7CloseSnapshot() {
 function o7ApplySkin(skin) {
     document.querySelectorAll('.o7').forEach(el => { el.dataset.skin = skin; });
     const label = skin === 'clean' ? 'Clean' : 'CRT';
-    ['skin-btn', 'skin-btn-mem'].forEach(id => {
+    ['skin-btn', 'skin-btn-mem', 'skin-btn-bio'].forEach(id => {
         const btn = document.getElementById(id);
         if (btn) {
             const text = btn.querySelector('.o7-nav-text');
@@ -4261,3 +4275,478 @@ document.addEventListener('keydown', function (e) {
     const modal = document.getElementById('wizard-modal');
     if (modal && modal.style.display === 'block') o7CloseWizard();
 });
+
+// ── Biometrics Management Panel (Phase 3) ───────────────────────────────────
+let _bioData = null;
+let _bioStagedTokens = { face: null, voice: null };
+let _bioPollTimer = null;
+let _bioVoiceRec = null;
+
+function _bioStopPoll() {
+    if (_bioPollTimer) {
+        clearInterval(_bioPollTimer);
+        _bioPollTimer = null;
+    }
+}
+
+async function fetchBiometrics() {
+    try {
+        const res = await fetch('/api/biometrics', { cache: 'no-store' });
+        const data = await res.json();
+        if (!data.ok) {
+            o7Toast(data.error || 'Could not load biometrics.');
+            return;
+        }
+        _bioData = data;
+        renderBiometrics(data);
+        if (data.enrollment && data.enrollment.running) {
+            if (!_bioPollTimer) {
+                _bioPollTimer = setInterval(fetchBiometrics, 2000);
+            }
+        } else {
+            _bioStopPoll();
+        }
+    } catch (e) {
+        console.error('fetchBiometrics error:', e);
+    }
+}
+
+function _bioPopulateTargetSelects(profiles) {
+    const names = (profiles || []).map(p => p.name);
+    ['bio-face-add-target', 'bio-voice-add-target'].forEach(id => {
+        const sel = document.getElementById(id);
+        if (!sel) return;
+        const prev = sel.value;
+        sel.innerHTML = '';
+        names.forEach(n => {
+            const opt = document.createElement('option');
+            opt.value = n;
+            opt.textContent = n;
+            sel.appendChild(opt);
+        });
+        if (prev && names.includes(prev)) sel.value = prev;
+    });
+}
+
+function renderBiometrics(data) {
+    const idState = data.identity || {};
+    const models = data.models || {};
+    const enroll = data.enrollment || {};
+    const profiles = data.profiles || [];
+
+    const spkEl = document.getElementById('bio-active-speaker');
+    if (spkEl) {
+        spkEl.textContent = idState.active_speaker
+            ? `${idState.active_speaker} (${idState.speaker_source || 'voice'}, ${idState.speaker_age_secs ?? 0}s)`
+            : 'None';
+    }
+    const faceEl = document.getElementById('bio-last-face');
+    if (faceEl) {
+        faceEl.textContent = idState.last_face
+            ? `${idState.last_face} (${idState.face_age_secs ?? 0}s ago)`
+            : 'None';
+    }
+    const distEl = document.getElementById('bio-tof-dist');
+    if (distEl) {
+        if (!idState.tof_available) {
+            distEl.textContent = 'Unavailable';
+        } else if (idState.tof_latest_cm !== null && idState.tof_latest_cm !== undefined) {
+            distEl.textContent = `${idState.tof_latest_cm} cm${idState.tof_present ? ' (present)' : ''}`;
+        } else {
+            distEl.textContent = idState.tof_present ? 'In range' : 'Clear';
+        }
+    }
+    const baseEl = document.getElementById('bio-tof-base');
+    if (baseEl) {
+        if (idState.tof_baseline_cm !== null && idState.tof_baseline_cm !== undefined) {
+            baseEl.textContent = `${idState.tof_baseline_cm} cm${idState.tof_calibrated_explicitly ? ' (calibrated)' : ' (auto)'}`;
+        } else {
+            baseEl.textContent = idState.tof_calibrated_explicitly ? 'Open space (calibrated)' : 'Uncalibrated';
+        }
+    }
+    const modEl = document.getElementById('bio-models-line');
+    if (modEl) {
+        modEl.textContent =
+            `Face: ${models.face_embedder || 'sface'} (thr ${models.face_threshold ?? '--'}, margin ${models.face_margin ?? '--'})  |  ` +
+            `Voice: ${models.speaker_model || 'resnet34'} (thr ${models.speaker_threshold ?? '--'}, band ${models.speaker_ambiguity_band ?? '--'}, margin ${models.speaker_margin ?? '--'})`;
+    }
+
+    const enrollEl = document.getElementById('bio-enroll-status');
+    if (enrollEl) {
+        if (enroll.running || enroll.last_message) {
+            enrollEl.style.display = 'block';
+            const prefix = enroll.running ? '⏳ IN PROGRESS: ' : (enroll.last_ok ? '✓ ' : '⚠ ');
+            enrollEl.textContent = prefix + (enroll.last_message || '');
+        } else {
+            enrollEl.style.display = 'none';
+        }
+    }
+
+    const countEl = document.getElementById('bio-profile-count');
+    if (countEl) countEl.textContent = `[ ${profiles.length} ]`;
+
+    _bioPopulateTargetSelects(profiles);
+
+    const listEl = document.getElementById('bio-profiles-list');
+    if (!listEl) return;
+    if (!profiles.length) {
+        listEl.innerHTML = '<p class="o7-label" style="color:var(--ink-3)">No biometric profiles registered yet.</p>';
+        return;
+    }
+
+    const isBusy = Boolean(data.busy || enroll.running);
+    listEl.innerHTML = profiles.map(p => {
+        const hon = p.honorific ? ` · "${escapeHtml(p.honorific)}"` : '';
+        const roleLabel = p.is_primary_owner ? 'primary owner' : p.role;
+        const dis = isBusy ? ' disabled' : '';
+        return `
+            <div class="o7-bio-row">
+                <div class="o7-bio-meta">
+                    <strong>${escapeHtml(p.name)}</strong>
+                    <span class="o7-bio-badge">${escapeHtml(roleLabel)}</span>
+                    <span class="o7-label" style="color:var(--ink-3)">Face: ${p.face_samples} (${p.face_templates}t) · Voice: ${p.voice_samples} (${p.voice_templates}t)${hon}</span>
+                </div>
+                <div class="o7-card-tools">
+                    <button type="button" class="o7-btn o7-btn-ghost o7-btn-sm" data-bio-action="edit" data-bio-name="${escapeHtml(p.name)}" data-bio-role="${escapeHtml(p.role)}" data-bio-hon="${escapeHtml(p.honorific || '')}" data-bio-primary="${p.is_primary_owner ? '1' : '0'}">Edit</button>
+                    <button type="button" class="o7-btn o7-btn-ghost o7-btn-sm" data-bio-action="enroll-face" data-bio-name="${escapeHtml(p.name)}"${dis}>Enroll Face</button>
+                    <button type="button" class="o7-btn o7-btn-ghost o7-btn-sm" data-bio-action="enroll-voice" data-bio-name="${escapeHtml(p.name)}"${dis}>Enroll Voice</button>
+                    <button type="button" class="o7-btn o7-btn-danger o7-btn-sm" data-bio-action="purge" data-bio-name="${escapeHtml(p.name)}"${dis}>Purge</button>
+                </div>
+            </div>
+        `;
+    }).join('');
+}
+
+document.addEventListener('click', function (e) {
+    const btn = e.target && e.target.closest ? e.target.closest('[data-bio-action]') : null;
+    if (!btn) return;
+    const action = btn.getAttribute('data-bio-action');
+    const name = btn.getAttribute('data-bio-name') || '';
+    if (action === 'edit') {
+        const nameIn = document.getElementById('bio-name-input');
+        const roleSel = document.getElementById('bio-role-select');
+        const honIn = document.getElementById('bio-honorific-input');
+        if (nameIn) nameIn.value = name;
+        if (roleSel) {
+            roleSel.value = btn.getAttribute('data-bio-role') || 'guest';
+            roleSel.disabled = btn.getAttribute('data-bio-primary') === '1';
+        }
+        if (honIn) honIn.value = btn.getAttribute('data-bio-hon') || '';
+        if (nameIn) nameIn.focus();
+    } else if (action === 'enroll-face') {
+        bioStartEnroll('face', name);
+    } else if (action === 'enroll-voice') {
+        bioStartEnroll('voice', name);
+    } else if (action === 'purge') {
+        bioPurgeProfile(name);
+    }
+});
+
+document.addEventListener('input', function (e) {
+    if (e.target && e.target.id === 'bio-name-input') {
+        const roleSel = document.getElementById('bio-role-select');
+        if (roleSel) roleSel.disabled = false;
+    }
+});
+
+async function bioSaveProfile() {
+    const nameIn = document.getElementById('bio-name-input');
+    const roleSel = document.getElementById('bio-role-select');
+    const honIn = document.getElementById('bio-honorific-input');
+    const name = (nameIn ? nameIn.value : '').trim();
+    const role = roleSel ? roleSel.value : 'guest';
+    const honorific = honIn ? honIn.value.trim() : '';
+    if (!name) {
+        o7Toast('Enter a name first.');
+        return;
+    }
+    try {
+        const res = await fetch('/api/biometrics/profile', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, role, honorific })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+            o7Toast(data.error || 'Could not save profile.');
+            return;
+        }
+        o7Toast(`Saved profile for ${data.profile.display_name} (${data.profile.role}).`);
+        fetchBiometrics();
+    } catch (e) {
+        o7Toast('Error saving profile.');
+    }
+}
+
+async function bioStartEnroll(kind, name) {
+    if (!name) return;
+    const verb = kind === 'face' ? 'guided multi-pose face' : '6-question guided voice';
+    if (!confirm(`Start ${verb} enrollment for "${name}" on Omega-7 now?`)) return;
+    try {
+        const res = await fetch('/api/biometrics/enroll', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kind, name })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+            o7Toast(data.error || 'Could not start enrollment.');
+            return;
+        }
+        o7Toast(data.message || `Started ${kind} enrollment.`);
+        fetchBiometrics();
+    } catch (e) {
+        o7Toast('Error starting enrollment.');
+    }
+}
+
+async function bioPurgeProfile(name) {
+    if (!name) return;
+    if (!confirm(`Request a full biometric & memory purge for "${name}"? Omega-7 will display a 4-digit confirmation code on its eye screen to confirm.`)) return;
+    try {
+        const res = await fetch('/api/biometrics/purge', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+            o7Toast(data.error || 'Purge request failed.');
+            return;
+        }
+        o7Toast(data.message || `Read the 4-digit code on Omega-7's eye to confirm purging ${name}.`);
+        fetchBiometrics();
+    } catch (e) {
+        o7Toast('Error requesting purge.');
+    }
+}
+
+async function bioCalibrateToF() {
+    const btn = document.getElementById('bio-calibrate-tof-btn');
+    if (btn) btn.disabled = true;
+    try {
+        for (let s = 3; s >= 1; s--) {
+            if (btn) btn.textContent = `Step clear (${s}s)...`;
+            await new Promise(r => setTimeout(r, 1000));
+        }
+        if (btn) btn.textContent = 'Measuring...';
+        const res = await fetch('/api/biometrics/calibrate_tof', { method: 'POST' });
+        const data = await res.json();
+        if (!data.ok) {
+            o7Toast(data.error || 'Rangefinder calibration failed.');
+            return;
+        }
+        o7Toast(data.message || 'Empty-scene baseline calibrated.');
+        fetchBiometrics();
+    } catch (e) {
+        o7Toast('Error calibrating rangefinder.');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Calibrate Empty Scene'; }
+    }
+}
+
+async function bioResetToF() {
+    try {
+        const res = await fetch('/api/biometrics/calibrate_tof', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reset: true })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+            o7Toast(data.error || 'Could not reset rangefinder baseline.');
+            return;
+        }
+        o7Toast(data.message || 'Rangefinder reset to automatic learning.');
+        fetchBiometrics();
+    } catch (e) {
+        o7Toast('Error resetting rangefinder.');
+    }
+}
+
+async function bioTestFace() {
+    const btn = document.getElementById('bio-test-face-btn');
+    const out = document.getElementById('bio-face-result');
+    const addRow = document.getElementById('bio-face-add-row');
+    if (btn) { btn.disabled = true; btn.textContent = 'Testing...'; }
+    _bioStagedTokens.face = null;
+    if (addRow) addRow.style.display = 'none';
+    try {
+        const res = await fetch('/api/biometrics/test_face', { method: 'POST' });
+        const data = await res.json();
+        if (out) out.style.display = 'block';
+        if (!data.ok) {
+            if (out) out.textContent = `Error: ${data.error || 'Face test failed.'}`;
+            return;
+        }
+        const matches = data.matches || [];
+        let html = '';
+        if (data.blank_frame) {
+            html = `<div>Frame appears too dark or lens is obstructed.</div>`;
+        } else if (!data.face_found && !matches.length) {
+            html = `<div>No face detected in frame.</div>`;
+        } else {
+            html = matches.map((m, idx) => {
+                const status = m.accepted ? `MATCH: ${escapeHtml(m.name)}` : `NO MATCH (${escapeHtml(m.reason)})`;
+                const margin = (m.margin !== null && m.margin !== undefined)
+                    ? ` · margin ${m.margin.toFixed(3)} vs ${escapeHtml(m.runner_up_name || '?')}`
+                    : '';
+                return `<div>Face #${idx + 1}: <strong>${status}</strong> · cos ${Number(m.score).toFixed(3)} / thr ${data.threshold}${margin} · det ${m.det_score}</div>`;
+            }).join('');
+        }
+        if (data.preview_jpeg_b64) {
+            html += `<img class="o7-bio-preview" src="data:image/jpeg;base64,${data.preview_jpeg_b64}" alt="Captured face test frame">`;
+        }
+        if (out) out.innerHTML = html;
+
+        if (data.can_add_sample && data.sample_id) {
+            _bioStagedTokens.face = data.sample_id;
+            if (addRow) addRow.style.display = 'flex';
+            const sel = document.getElementById('bio-face-add-target');
+            if (sel && matches.length === 1 && matches[0].name) {
+                sel.value = matches[0].name;
+            }
+        }
+    } catch (e) {
+        if (out) { out.style.display = 'block'; out.textContent = 'Face test request failed.'; }
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Test Face'; }
+    }
+}
+
+async function bioToggleVoiceTest() {
+    const btn = document.getElementById('bio-test-voice-btn');
+    if (_bioVoiceRec) {
+        await _bioStopVoiceTest();
+        return;
+    }
+    let ctx = null;
+    let stream = null;
+    try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        try {
+            ctx = new AudioCtx({ sampleRate: 16000 });
+        } catch (rateErr) {
+            ctx = new AudioCtx();
+        }
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        let source;
+        try {
+            source = ctx.createMediaStreamSource(stream);
+        } catch (srcErr) {
+            // Firefox rejects connecting a native-rate stream to a 16 kHz AudioContext.
+            try { await ctx.close(); } catch (e) {}
+            ctx = new AudioCtx();
+            source = ctx.createMediaStreamSource(stream);
+        }
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const chunks = [];
+        proc.onaudioprocess = function (ev) {
+            chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+        };
+        source.connect(proc);
+        proc.connect(ctx.destination);
+        const timer = setTimeout(() => { _bioStopVoiceTest(); }, 6000);
+        _bioVoiceRec = { ctx, stream, source, proc, chunks, timer };
+        if (btn) btn.textContent = 'Stop & Score';
+        o7Toast('Speak a 3-5 second test phrase...');
+    } catch (e) {
+        if (stream) {
+            try { stream.getTracks().forEach(t => t.stop()); } catch (stopErr) {}
+        }
+        if (ctx) {
+            try { await ctx.close(); } catch (closeErr) {}
+        }
+        o7Toast('Microphone unavailable; use Upload WAV instead.');
+    }
+}
+
+async function _bioStopVoiceTest() {
+    const rec = _bioVoiceRec;
+    _bioVoiceRec = null;
+    const btn = document.getElementById('bio-test-voice-btn');
+    if (btn) btn.textContent = 'Record Test';
+    if (!rec) return;
+    clearTimeout(rec.timer);
+    try { rec.proc.disconnect(); rec.source.disconnect(); } catch (e) {}
+    try { rec.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+    const rate = Math.round(rec.ctx.sampleRate || 16000);
+    try { await rec.ctx.close(); } catch (e) {}
+    if (!rec.chunks.length) return;
+    const wavBlob = encodeWAV(rec.chunks, rate);
+    await bioSendVoiceTest(wavBlob);
+}
+
+async function bioUploadVoiceTest(inputEl) {
+    if (!inputEl || !inputEl.files || !inputEl.files[0]) return;
+    const file = inputEl.files[0];
+    inputEl.value = '';
+    await bioSendVoiceTest(file);
+}
+
+async function bioSendVoiceTest(wavBlob) {
+    const out = document.getElementById('bio-voice-result');
+    const addRow = document.getElementById('bio-voice-add-row');
+    _bioStagedTokens.voice = null;
+    if (addRow) addRow.style.display = 'none';
+    if (out) { out.style.display = 'block'; out.textContent = 'Scoring voice sample...'; }
+    try {
+        const res = await fetch('/api/biometrics/test_voice', {
+            method: 'POST',
+            headers: { 'Content-Type': 'audio/wav' },
+            body: wavBlob
+        });
+        const data = await res.json();
+        if (!data.ok) {
+            if (out) out.textContent = `Error: ${data.error || 'Voice test failed.'}`;
+            return;
+        }
+        const scoreStr = (data.score !== null && data.score !== undefined) ? Number(data.score).toFixed(3) : '--';
+        const leanStr = data.lean_name ? ` (lean: ${escapeHtml(data.lean_name)})` : '';
+        const who = data.name ? escapeHtml(data.name) : 'Unknown';
+        if (out) {
+            out.innerHTML =
+                `<div>Verdict: <strong>${escapeHtml((data.status || '').toUpperCase())}</strong> → <strong>${who}</strong>${leanStr}</div>` +
+                `<div>Cosine: ${scoreStr} / thr ${data.threshold} · voiced ${data.voiced_secs}s · reason: ${escapeHtml(data.reason || '')}</div>`;
+        }
+        if (data.can_add_sample && data.sample_id) {
+            _bioStagedTokens.voice = data.sample_id;
+            if (addRow) addRow.style.display = 'flex';
+            const sel = document.getElementById('bio-voice-add-target');
+            if (sel && (data.name || data.lean_name)) {
+                sel.value = data.name || data.lean_name;
+            }
+        }
+    } catch (e) {
+        if (out) out.textContent = 'Voice test request failed.';
+    }
+}
+
+async function bioAddStagedSample(kind) {
+    const token = _bioStagedTokens[kind];
+    const sel = document.getElementById(kind === 'face' ? 'bio-face-add-target' : 'bio-voice-add-target');
+    const addRow = document.getElementById(kind === 'face' ? 'bio-face-add-row' : 'bio-voice-add-row');
+    const name = sel ? sel.value : '';
+    if (!token || !name) {
+        o7Toast('Run a fresh test and select a target profile first.');
+        return;
+    }
+    try {
+        const res = await fetch('/api/biometrics/add_sample', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kind, name, sample_id: token })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+            o7Toast(data.error || 'Could not add sample.');
+            return;
+        }
+        _bioStagedTokens[kind] = null;
+        if (addRow) addRow.style.display = 'none';
+        o7Toast(data.message || `Added ${kind} sample to ${name}.`);
+        fetchBiometrics();
+    } catch (e) {
+        o7Toast('Error adding sample.');
+    }
+}

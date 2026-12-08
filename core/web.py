@@ -32,6 +32,234 @@ _audio_lock = threading.Lock()
 _audio_history = collections.OrderedDict()
 _audio_history_bytes = 0
 
+# Scoped Biometrics panel state (Phase 3): single-slot staged diagnostic samples
+# (bounded RAM on 2 GiB Pi 5, 5-min TTL with timer cleanup, single-consume),
+# unified `_bio_busy_op` mutex across enroll/add_sample/purge, and main-loop
+# enrollment & eye-code purge handoffs so HTTP threads never race audio or history.
+_BIO_SAMPLE_TTL_SECS = 300.0
+_BIO_ENROLL_TIMEOUT_SECS = 360.0
+_bio_lock = threading.Lock()
+_bio_staged: dict[str, dict] = {}
+_bio_prune_timer: threading.Timer | None = None
+_bio_busy_op: str | None = None
+_bio_busy_started_at: float = 0.0
+_bio_token_seq: int = 0
+_bio_active_token: int | None = None
+_bio_purge_handoff_until: float = 0.0
+_bio_main_runner_active: bool = False
+_bio_enroll_queue: queue.Queue = queue.Queue()
+_bio_purge_request_cb = None
+_bio_enroll_state: dict = {
+    "running": False,
+    "kind": None,
+    "name": None,
+    "started_at": 0.0,
+    "last_message": "",
+    "last_ok": None,
+    "finished_at": 0.0,
+}
+
+
+def _bio_prune_expired_locked(now: float | None = None) -> None:
+    t = time.time() if now is None else float(now)
+    for k in list(_bio_staged.keys()):
+        if t - float(_bio_staged[k].get("created_at", 0.0)) > _BIO_SAMPLE_TTL_SECS:
+            _bio_staged.pop(k, None)
+
+
+def _bio_schedule_prune_locked() -> None:
+    global _bio_prune_timer
+    if _bio_prune_timer is not None:
+        try:
+            _bio_prune_timer.cancel()
+        except Exception:
+            pass
+    if not _bio_staged:
+        _bio_prune_timer = None
+        return
+
+    def _prune_cb():
+        with _bio_lock:
+            _bio_prune_expired_locked()
+            if _bio_staged:
+                _bio_schedule_prune_locked()
+
+    t = threading.Timer(_BIO_SAMPLE_TTL_SECS + 1.0, _prune_cb)
+    t.daemon = True
+    t.start()
+    _bio_prune_timer = t
+
+
+def _bio_check_timeout_locked(now: float | None = None) -> None:
+    global _bio_busy_op, _bio_busy_started_at, _bio_active_token
+    t = time.time() if now is None else float(now)
+    if _bio_busy_op == "enroll" and _bio_busy_started_at > 0.0 and (t - _bio_busy_started_at) > _BIO_ENROLL_TIMEOUT_SECS:
+        print("[web] Biometrics enrollment timed out after 6 min — releasing lock.")
+        _bio_busy_op = None
+        _bio_busy_started_at = 0.0
+        _bio_active_token = None
+        _bio_enroll_state.update({
+            "running": False,
+            "last_message": "Enrollment timed out after 6 minutes.",
+            "last_ok": False,
+            "finished_at": t,
+        })
+
+
+def _bio_try_claim_locked(op: str) -> tuple[int | None, str | None]:
+    """Attempt to claim the single biometric mutating-op slot.
+
+    Returns `(token, None)` on success or `(None, error_message)` if busy.
+    """
+    global _bio_busy_op, _bio_busy_started_at, _bio_token_seq, _bio_active_token
+    _bio_check_timeout_locked()
+    if _bio_busy_op is not None:
+        return None, f"Another biometric operation ('{_bio_busy_op}') is currently in progress; wait for it to finish."
+    _bio_token_seq += 1
+    _bio_busy_op = op
+    _bio_busy_started_at = time.time()
+    _bio_active_token = _bio_token_seq
+    return _bio_active_token, None
+
+
+def _bio_release_locked(op: str | None = None, *, token: int | None = None) -> None:
+    global _bio_busy_op, _bio_busy_started_at, _bio_active_token
+    if token is not None and _bio_active_token != token:
+        return
+    if op is None or _bio_busy_op == op:
+        _bio_busy_op = None
+        _bio_busy_started_at = 0.0
+        _bio_active_token = None
+
+
+def has_active_confirm_code() -> bool:
+    """True while a physical 4-digit eye confirmation code is currently armed."""
+    with _auth_lock:
+        return _confirm_code is not None and time.time() <= _confirm_code_expires
+
+
+def clear_staged_biometrics() -> None:
+    """Drop all staged test frames/audio immediately (e.g. after any purge)."""
+    with _bio_lock:
+        _bio_staged.clear()
+        _bio_schedule_prune_locked()
+
+
+def set_biometrics_runner_active(active: bool) -> None:
+    """Called by core.main on startup so web enrollments run sequentially on the main loop."""
+    global _bio_main_runner_active
+    with _bio_lock:
+        _bio_main_runner_active = bool(active)
+
+
+def register_purge_request_cb(cb) -> None:
+    """Register main-loop callback `cb(name) -> str` for eye-code-confirmed purges."""
+    global _bio_purge_request_cb
+    with _bio_lock:
+        _bio_purge_request_cb = cb
+
+
+def pop_biometrics_enroll_job() -> tuple[int, str, str] | None:
+    """Pop the live queued `(token, kind, canonical_name)` enrollment job for the main loop.
+
+    Drops any stale timed-out jobs and restarts the execution timeout clock once popped.
+    """
+    global _bio_busy_started_at
+    with _bio_lock:
+        _bio_check_timeout_locked()
+        while True:
+            try:
+                tok, kind, name = _bio_enroll_queue.get_nowait()
+            except queue.Empty:
+                return None
+            if _bio_busy_op == "enroll" and _bio_active_token == tok:
+                _bio_busy_started_at = time.time()
+                return (tok, kind, name)
+
+
+def finish_biometrics_enroll_job(ok: bool, message: str, *, token: int | None = None) -> None:
+    """Mark the active enrollment job complete and release its token-scoped mutex."""
+    with _bio_lock:
+        if token is not None and _bio_active_token != token:
+            return
+        _bio_enroll_state.update({
+            "running": False,
+            "last_message": str(message or ""),
+            "last_ok": bool(ok),
+            "finished_at": time.time(),
+        })
+        _bio_release_locked("enroll", token=token)
+
+
+def is_biometrics_enrollment_running() -> bool:
+    """True while a Web Remote guided face/voice enrollment is pending or active."""
+    with _bio_lock:
+        _bio_check_timeout_locked()
+        return bool(_bio_enroll_state["running"])
+
+
+def is_biometrics_busy() -> bool:
+    """True while any mutating biometric operation (enroll, add_sample, purge) is running."""
+    with _bio_lock:
+        _bio_check_timeout_locked()
+        return _bio_busy_op is not None
+
+
+def run_under_bio_op(op: str, fn, *, wait_secs: float = 15.0):
+    """Run `fn()` while holding the biometric mutex (never falls through unlocked)."""
+    deadline = time.monotonic() + max(0.0, float(wait_secs))
+    tok: int | None = None
+    while True:
+        with _bio_lock:
+            tok, err = _bio_try_claim_locked(op)
+            if err is None:
+                _bio_staged.clear()
+                _bio_schedule_prune_locked()
+                break
+        if time.monotonic() >= deadline:
+            return "Biometric system is currently busy; please try again once the active operation finishes."
+        if threading.current_thread() is threading.main_thread():
+            try:
+                from core import watchdog
+                watchdog.beat()
+            except Exception:
+                pass
+        time.sleep(0.1)
+    try:
+        return fn()
+    finally:
+        with _bio_lock:
+            _bio_release_locked(op, token=tok)
+
+
+def _bio_reset_for_tests() -> None:
+    """Clear staged biometric test samples, locks, callbacks, and queue (tests only)."""
+    global _bio_busy_op, _bio_busy_started_at, _bio_active_token, _bio_purge_handoff_until
+    global _bio_main_runner_active, _bio_purge_request_cb
+    with _bio_lock:
+        _bio_staged.clear()
+        _bio_schedule_prune_locked()
+        _bio_busy_op = None
+        _bio_busy_started_at = 0.0
+        _bio_active_token = None
+        _bio_purge_handoff_until = 0.0
+        _bio_main_runner_active = False
+        _bio_purge_request_cb = None
+        while not _bio_enroll_queue.empty():
+            try:
+                _bio_enroll_queue.get_nowait()
+            except queue.Empty:
+                break
+        _bio_enroll_state.update({
+            "running": False,
+            "kind": None,
+            "name": None,
+            "started_at": 0.0,
+            "last_message": "",
+            "last_ok": None,
+            "finished_at": 0.0,
+        })
+
 
 # ── Web remote access control ─────────────────────────────────────────────────────
 # Every page, API route and stream requires a login, except while the unit is still
@@ -751,7 +979,10 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
 
     # Request bodies are capped before any handler reads them (handlers read
     # Content-Length bytes into memory): 10 MB for recorded audio, 1 MB otherwise.
-    _BODY_LIMITS = {"/api/upload_audio": 10 * 1024 * 1024}
+    _BODY_LIMITS = {
+        "/api/upload_audio": 10 * 1024 * 1024,
+        "/api/biometrics/test_voice": 10 * 1024 * 1024,
+    }
     _DEFAULT_BODY_LIMIT = 1024 * 1024
 
     def _body_size_ok(self, path: str) -> bool:
@@ -1512,6 +1743,489 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             self._send_json({"ok": False, "error": str(e)}, 500)
 
+    # ── Biometrics Management API (Phase 3) ──────────────────────────────────
+
+    def _handle_biometrics_get(self) -> None:
+        try:
+            from core import db, identity, proximity, speaker_id
+            try:
+                from core import face_rec
+            except ImportError:
+                face_rec = None
+
+            face_stats = face_rec.profile_stats() if face_rec is not None else {}
+            voice_stats = speaker_id.profile_stats()
+            db_rows = {r["canonical_key"]: r for r in db.list_identities()}
+
+            merged: dict[str, dict] = {}
+
+            def _ensure(display_name: str) -> dict:
+                key = display_name.strip().lower()
+                if key not in merged:
+                    row = db_rows.get(key)
+                    is_primary = config.is_owner_name(display_name)
+                    default_role = "owner" if is_primary else "guest"
+                    default_hon = ""
+                    if is_primary:
+                        default_hon = str(
+                            (config._OWNER_PROFILE or {}).get("honorific")
+                            or (config._OWNER_PROFILE or {}).get("title")
+                            or ""
+                        ).strip()
+                    merged[key] = {
+                        "name": (row["display_name"] if row else display_name),
+                        "canonical_key": key,
+                        "role": (row["role"] if row else default_role),
+                        "honorific": (row["honorific"] if row else default_hon),
+                        "is_primary_owner": is_primary,
+                        "face_samples": 0,
+                        "face_templates": 0,
+                        "voice_samples": 0,
+                        "voice_templates": 0,
+                    }
+                return merged[key]
+
+            for r in db_rows.values():
+                _ensure(r["display_name"])
+            for name, st in face_stats.items():
+                rec = _ensure(name)
+                rec["face_samples"] = int(st.get("samples", 0))
+                rec["face_templates"] = int(st.get("templates", 0))
+            for name, st in voice_stats.items():
+                rec = _ensure(name)
+                rec["voice_samples"] = int(st.get("samples", 0))
+                rec["voice_templates"] = int(st.get("templates", 0))
+            # Only add a placeholder owner row if no DB/enrolled profile already matches
+            # the primary owner (avoids showing both "Sean Speer" and "Sean").
+            owner = config.owner_name()
+            if owner and not any(p["is_primary_owner"] for p in merged.values()):
+                _ensure(owner.split()[0] or owner)
+
+            role_rank = {"owner": 0, "household": 1, "guest": 2}
+            profiles = sorted(
+                merged.values(),
+                key=lambda p: (role_rank.get(p["role"], 9), p["canonical_key"]),
+            )
+
+            id_snap = identity.snapshot()
+            latest_cm = proximity.get_latest_distance_cm() if proximity.available() else None
+            id_snap["tof_available"] = bool(proximity.available())
+            id_snap["tof_latest_cm"] = round(float(latest_cm), 1) if latest_cm is not None else None
+
+            with _bio_lock:
+                _bio_check_timeout_locked()
+                _bio_prune_expired_locked()
+                enroll_snap = dict(_bio_enroll_state)
+                busy_op = _bio_busy_op
+
+            models = {
+                "face_embedder": face_rec.active_embedder_name() if face_rec is not None else str(getattr(config, "FACE_EMBEDDER", "sface")),
+                "face_threshold": float(getattr(config, "FACE_COSINE_THRESHOLD", 0.363)),
+                "face_margin": float(getattr(config, "FACE_ID_MARGIN", 0.06)),
+                "speaker_model": speaker_id.active_model_name(),
+                "speaker_threshold": float(getattr(config, "SPEAKER_COSINE_THRESHOLD", 0.45)),
+                "speaker_ambiguity_band": float(getattr(config, "SPEAKER_AMBIGUITY_BAND", 0.10)),
+                "speaker_margin": float(getattr(config, "SPEAKER_ID_MARGIN", 0.06)),
+            }
+
+            self._send_json({
+                "ok": True,
+                "profiles": profiles,
+                "identity": id_snap,
+                "models": models,
+                "enrollment": enroll_snap,
+                "busy": busy_op is not None,
+                "busy_op": busy_op,
+            })
+        except Exception as e:
+            self._send_json({"ok": False, "error": str(e)}, 500)
+
+    def _handle_biometrics_profile(self) -> None:
+        try:
+            data = self._read_json() or {}
+            name = str(data.get("name") or "").strip()
+            role = data.get("role")
+            honorific = data.get("honorific")
+            canonical = config.canonical_identity_name(name)
+            if not canonical:
+                self._send_json(
+                    {"ok": False, "error": "Invalid identity name: letters, digits, spaces, hyphens and apostrophes only."},
+                    400,
+                )
+                return
+            if config.is_owner_name(canonical) and role is not None and str(role).strip().lower() != "owner":
+                self._send_json(
+                    {"ok": False, "error": "The primary owner's role must remain 'owner'."},
+                    400,
+                )
+                return
+            from core import db
+            row = db.upsert_identity(canonical, role=role, honorific=honorific)
+            self._send_json({"ok": True, "profile": row})
+        except ValueError as e:
+            self._send_json({"ok": False, "error": str(e)}, 400)
+        except Exception as e:
+            self._send_json({"ok": False, "error": str(e)}, 500)
+
+    def _handle_biometrics_test_face(self) -> None:
+        try:
+            import base64
+            import secrets
+            from core import camera
+
+            with _bio_lock:
+                _bio_check_timeout_locked()
+                if _bio_busy_op == "enroll":
+                    self._send_json(
+                        {"ok": False, "error": "Cannot run face test while an enrollment is in progress."},
+                        409,
+                    )
+                    return
+
+            frame, matches, face_found = camera.capture_and_identify_all()
+            if frame is None:
+                self._send_json(
+                    {"ok": False, "error": "Camera is disabled or returned no frame."},
+                    503,
+                )
+                return
+
+            blank_frame = camera.is_frame_blank(frame)
+            formatted = []
+            for m in matches:
+                formatted.append({
+                    "name": m.name,
+                    "accepted": bool(m.accepted),
+                    "score": round(float(m.score), 4),
+                    "runner_up_name": m.runner_up_name,
+                    "runner_up_score": round(float(m.runner_up_score), 4) if m.runner_up_score is not None else None,
+                    "margin": round(float(m.margin), 4) if m.margin is not None else None,
+                    "det_score": round(float(m.det_score), 3),
+                    "reason": m.reason,
+                    "embedder": m.embedder,
+                })
+
+            sample_id = None
+            if not blank_frame and face_found and len(matches) == 1:
+                sample_id = secrets.token_hex(12)
+                with _bio_lock:
+                    _bio_prune_expired_locked()
+                    _bio_staged["face"] = {
+                        "token": sample_id,
+                        "created_at": time.time(),
+                        "payload": frame.copy() if hasattr(frame, "copy") else frame,
+                    }
+                    _bio_schedule_prune_locked()
+
+            preview_b64 = None
+            try:
+                jpeg = camera._encode_display_jpeg(frame, quality=72)
+                if jpeg:
+                    preview_b64 = base64.b64encode(jpeg).decode("ascii")
+            except Exception:
+                preview_b64 = None
+
+            self._send_json({
+                "ok": True,
+                "face_found": bool(face_found),
+                "blank_frame": bool(blank_frame),
+                "matches": formatted,
+                "sample_id": sample_id,
+                "can_add_sample": bool(sample_id),
+                "preview_jpeg_b64": preview_b64,
+                "threshold": float(getattr(config, "FACE_COSINE_THRESHOLD", 0.363)),
+                "margin_required": float(getattr(config, "FACE_ID_MARGIN", 0.06)),
+            })
+        except Exception as e:
+            self._send_json({"ok": False, "error": str(e)}, 500)
+
+    def _handle_biometrics_test_voice(self) -> None:
+        try:
+            import secrets
+            from core import speaker_id
+
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+            wav_bytes = self.rfile.read(content_length) if content_length > 0 else b""
+            if len(wav_bytes) < 100:
+                self._send_json({"ok": False, "error": "Audio sample too short."}, 400)
+                return
+
+            # Strictly read-only diagnostic check: never mutates live continuity state.
+            res = speaker_id.identify_speaker_result(wav_bytes, update_continuity=False)
+            voiced_secs = float(res.voiced_secs)
+            # On a fresh unit with no enrolled voice models yet, still measure voiced
+            # duration so the owner can stage and add their first sample.
+            if res.reason == "no_models" and voiced_secs <= 0.0:
+                try:
+                    _, voiced_secs = speaker_id._extract_voiced_pcm(wav_bytes)
+                    voiced_secs = float(voiced_secs)
+                except Exception:
+                    voiced_secs = 0.0
+
+            sample_id = None
+            if voiced_secs >= 1.0:
+                sample_id = secrets.token_hex(12)
+                with _bio_lock:
+                    _bio_prune_expired_locked()
+                    _bio_staged["voice"] = {
+                        "token": sample_id,
+                        "created_at": time.time(),
+                        "payload": wav_bytes,
+                    }
+                    _bio_schedule_prune_locked()
+
+            self._send_json({
+                "ok": True,
+                "status": res.status,
+                "name": res.name,
+                "lean_name": res.lean_name,
+                "score": round(float(res.score), 4) if res.score is not None else None,
+                "voiced_secs": round(voiced_secs, 2),
+                "reason": res.reason,
+                "sample_id": sample_id,
+                "can_add_sample": bool(sample_id),
+                "threshold": float(getattr(config, "SPEAKER_COSINE_THRESHOLD", 0.45)),
+                "ambiguity_band": float(getattr(config, "SPEAKER_AMBIGUITY_BAND", 0.10)),
+                "margin_required": float(getattr(config, "SPEAKER_ID_MARGIN", 0.06)),
+            })
+        except Exception as e:
+            self._send_json({"ok": False, "error": str(e)}, 500)
+
+    def _handle_biometrics_add_sample(self) -> None:
+        tok: int | None = None
+        try:
+            data = self._read_json() or {}
+            kind = str(data.get("kind") or "").strip().lower()
+            name = str(data.get("name") or "").strip()
+            sample_id = str(data.get("sample_id") or "").strip()
+
+            if kind not in ("face", "voice"):
+                self._send_json({"ok": False, "error": "kind must be 'face' or 'voice'."}, 400)
+                return
+            canonical = config.canonical_identity_name(name)
+            if not canonical:
+                self._send_json(
+                    {"ok": False, "error": "Invalid identity name: letters, digits, spaces, hyphens and apostrophes only."},
+                    400,
+                )
+                return
+            if not sample_id:
+                self._send_json({"ok": False, "error": "Missing sample_id."}, 400)
+                return
+
+            with _bio_lock:
+                tok, busy_err = _bio_try_claim_locked("add_sample")
+                if busy_err:
+                    self._send_json({"ok": False, "error": busy_err}, 409)
+                    return
+                _bio_prune_expired_locked()
+                entry = _bio_staged.get(kind)
+                if not entry or entry.get("token") != sample_id:
+                    self._send_json(
+                        {"ok": False, "error": "Staged sample expired or not found. Run a fresh test first."},
+                        400,
+                    )
+                    return
+                # Single-consume: pop before committing so the same sample cannot be submitted twice.
+                payload = _bio_staged.pop(kind)["payload"]
+                _bio_schedule_prune_locked()
+
+            if kind == "face":
+                from core import face_rec
+                ok, msg = face_rec.add_face_sample(canonical, payload)
+            else:
+                from core import speaker_id
+                ok, msg = speaker_id.add_voice_sample(canonical, payload)
+
+            if not ok:
+                self._send_json({"ok": False, "error": msg}, 400)
+                return
+
+            try:
+                from core import db
+                db.upsert_identity(canonical)
+            except Exception:
+                pass
+            self._send_json({"ok": True, "kind": kind, "name": canonical, "message": msg})
+        except Exception as e:
+            self._send_json({"ok": False, "error": str(e)}, 500)
+        finally:
+            if tok is not None:
+                with _bio_lock:
+                    _bio_release_locked("add_sample", token=tok)
+
+    def _handle_biometrics_enroll(self) -> None:
+        try:
+            data = self._read_json() or {}
+            kind = str(data.get("kind") or "").strip().lower()
+            name = str(data.get("name") or "").strip()
+
+            if kind not in ("face", "voice"):
+                self._send_json({"ok": False, "error": "kind must be 'face' or 'voice'."}, 400)
+                return
+            canonical = config.canonical_identity_name(name)
+            if not canonical:
+                self._send_json(
+                    {"ok": False, "error": "Invalid identity name: letters, digits, spaces, hyphens and apostrophes only."},
+                    400,
+                )
+                return
+
+            if has_active_confirm_code():
+                self._send_json(
+                    {"ok": False, "error": "A physical eye-code confirmation is pending; complete or cancel it first."},
+                    409,
+                )
+                return
+
+            with _bio_lock:
+                if time.time() < _bio_purge_handoff_until:
+                    self._send_json(
+                        {"ok": False, "error": "A physical purge confirmation was just requested; complete or cancel it first."},
+                        409,
+                    )
+                    return
+                tok, busy_err = _bio_try_claim_locked("enroll")
+                if busy_err or tok is None:
+                    self._send_json({"ok": False, "error": busy_err or "Biometric system busy."}, 409)
+                    return
+                _bio_enroll_state.update({
+                    "running": True,
+                    "kind": kind,
+                    "name": canonical,
+                    "started_at": time.time(),
+                    "last_message": f"Queued guided {kind} enrollment for {canonical}...",
+                    "last_ok": None,
+                })
+                use_main_runner = _bio_main_runner_active
+
+            if use_main_runner:
+                # Queue onto core.main's main loop so enrollment NEVER collides with
+                # active turns, reminders, morning greetings, or barge-in mic capture.
+                _bio_enroll_queue.put((tok, kind, canonical))
+                trigger_cancel()
+            else:
+                def _run_enroll(job_tok=tok):
+                    msg = ""
+                    ok = False
+                    try:
+                        if kind == "face":
+                            from core import camera
+                            msg = camera.register_face(canonical)
+                            low = (msg or "").lower()
+                            ok = "registered successfully" in low and "failed" not in low
+                        else:
+                            from core import speaker_id
+                            msg = speaker_id.register_voice(canonical)
+                            low = (msg or "").lower()
+                            ok = "registration complete" in low and "failed" not in low
+                        if ok:
+                            try:
+                                from core import db
+                                db.upsert_identity(canonical)
+                            except Exception:
+                                pass
+                    except Exception as err:
+                        msg = f"{kind.capitalize()} enrollment error: {err}"
+                        ok = False
+                    finally:
+                        finish_biometrics_enroll_job(ok, msg, token=job_tok)
+
+                trigger_cancel()
+                threading.Thread(target=_run_enroll, daemon=True, name=f"bio-enroll-{kind}").start()
+
+            self._send_json(
+                {
+                    "ok": True,
+                    "started": True,
+                    "kind": kind,
+                    "name": canonical,
+                    "message": f"Started guided {kind} enrollment for {canonical}. Stand before {config.SKULL_NAME} and follow its prompts.",
+                },
+                202,
+            )
+        except Exception as e:
+            self._send_json({"ok": False, "error": str(e)}, 500)
+
+    def _handle_biometrics_purge(self) -> None:
+        global _bio_purge_handoff_until
+        tok: int | None = None
+        try:
+            data = self._read_json() or {}
+            name = str(data.get("name") or "").strip()
+            canonical = config.canonical_identity_name(name)
+            if not canonical:
+                self._send_json(
+                    {"ok": False, "error": "Invalid identity name: letters, digits, spaces, hyphens and apostrophes only."},
+                    400,
+                )
+                return
+
+            with _bio_lock:
+                tok, busy_err = _bio_try_claim_locked("purge")
+                if busy_err:
+                    self._send_json({"ok": False, "error": busy_err}, 409)
+                    return
+                purge_cb = _bio_purge_request_cb
+                _bio_staged.clear()
+                _bio_schedule_prune_locked()
+
+            # Policy: irreversible identity purges ALWAYS require physical eye-code
+            # confirmation and execute on core.main's main thread (never bypassing
+            # the eye-code trust boundary or mutating conversation history from HTTP).
+            if purge_cb is None:
+                self._send_json(
+                    {"ok": False, "error": "Physical eye-code confirmation is unavailable (main loop not connected)."},
+                    503,
+                )
+                return
+
+            with _bio_lock:
+                _bio_purge_handoff_until = time.time() + 10.0
+            purge_cb(canonical)
+            trigger_cancel()
+            self._send_json(
+                {
+                    "ok": True,
+                    "confirmation_required": True,
+                    "name": canonical,
+                    "message": (
+                        f"Physical confirmation required: read the 4-digit code shown on "
+                        f"{config.SKULL_NAME}'s eye screen aloud to confirm purging '{canonical}'."
+                    ),
+                },
+                202,
+            )
+        except Exception as e:
+            self._send_json({"ok": False, "error": str(e)}, 500)
+        finally:
+            if tok is not None:
+                with _bio_lock:
+                    _bio_release_locked("purge", token=tok)
+
+    def _handle_biometrics_calibrate_tof(self) -> None:
+        try:
+            data = self._read_json() or {}
+            from core import identity, proximity
+            if data.get("reset"):
+                ok, msg = identity.reset_tof_calibration()
+                self._send_json({"ok": ok, "baseline_cm": None, "message": msg})
+                return
+            if not proximity.available():
+                self._send_json(
+                    {"ok": False, "error": "VL53L1X rangefinder is disabled or unavailable."},
+                    503,
+                )
+                return
+            cm = proximity.read_cm_average(samples=5)
+            ok, msg, baseline_cm = identity.calibrate_empty_scene(cm)
+            if not ok:
+                self._send_json({"ok": False, "error": msg, "measured_cm": cm}, 400)
+                return
+            self._send_json({"ok": True, "baseline_cm": baseline_cm, "measured_cm": cm, "message": msg})
+        except Exception as e:
+            self._send_json({"ok": False, "error": str(e)}, 500)
+
     def do_GET(self) -> None:
         global _web_client_connected
         if self._guard("GET"):
@@ -1545,8 +2259,10 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             "/": self._handle_root,
             "/campaign": self._handle_campaign_page,
             "/memory": self._handle_root,
+            "/biometrics": self._handle_root,
             "/api/campaign": self._handle_campaign_get,
             "/api/memory": self._handle_memory_get,
+            "/api/biometrics": self._handle_biometrics_get,
             "/api/app.js": self._handle_app_js,
             "/manifest.webmanifest": self._handle_manifest,
             "/favicon.svg": self._handle_favicon,
@@ -1797,6 +2513,13 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             "/api/memory/add": self._handle_memory_add,
             "/api/memory/update": self._handle_memory_update,
             "/api/memory/delete": self._handle_memory_delete,
+            "/api/biometrics/profile": self._handle_biometrics_profile,
+            "/api/biometrics/test_face": self._handle_biometrics_test_face,
+            "/api/biometrics/test_voice": self._handle_biometrics_test_voice,
+            "/api/biometrics/add_sample": self._handle_biometrics_add_sample,
+            "/api/biometrics/enroll": self._handle_biometrics_enroll,
+            "/api/biometrics/purge": self._handle_biometrics_purge,
+            "/api/biometrics/calibrate_tof": self._handle_biometrics_calibrate_tof,
         }
 
         handler = post_routes.get(path_clean)
@@ -3025,6 +3748,55 @@ HTML_CLIENT = """<!DOCTYPE html>
             background: #000;
         }
 
+        /* ── biometrics management view ───────────────────────────────── */
+        .o7-bio-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: var(--sp-2);
+            padding: 10px 12px;
+            border: 1px solid var(--hairline);
+            border-radius: var(--r-1);
+            background: rgba(3, 14, 7, 0.65);
+        }
+        .o7-bio-meta {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            min-width: 180px;
+        }
+        .o7-bio-badge {
+            display: inline-block;
+            padding: 2px 7px;
+            border-radius: 999px;
+            border: 1px solid var(--hairline-2);
+            font-size: 10px;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: var(--acc);
+        }
+        .o7-bio-result {
+            padding: 10px 12px;
+            border: 1px solid var(--hairline);
+            border-radius: var(--r-1);
+            background: rgba(2, 10, 5, 0.72);
+            font-size: 12px;
+            line-height: 1.5;
+            color: var(--ink-2);
+        }
+        .o7-bio-preview {
+            display: block;
+            max-width: 240px;
+            max-height: 180px;
+            margin-top: 8px;
+            border-radius: var(--r-1);
+            border: 1px solid var(--hairline);
+            object-fit: contain;
+            background: #000;
+        }
+
         /* ── narrow screens ───────────────────────────────────────────── */
         @media (max-width: 680px) {
             .o7 { font-size: 14px; }
@@ -3071,6 +3843,9 @@ HTML_CLIENT = """<!DOCTYPE html>
                     </a>
                     <a href="/memory" onclick="event.preventDefault(); navigateToView('/memory');" title="Long-term memory bank">
                         <span class="o7-nav-icon" aria-hidden="true">🧠</span><span class="o7-nav-text">Memory</span><span class="o7-nav-short" aria-hidden="true">Mem</span>
+                    </a>
+                    <a href="/biometrics" onclick="event.preventDefault(); navigateToView('/biometrics');" title="Biometric identity registry">
+                        <span class="o7-nav-icon" aria-hidden="true">👁</span><span class="o7-nav-text">Biometrics</span><span class="o7-nav-short" aria-hidden="true">Bio</span>
                     </a>
                     <a href="/campaign" title="Roleplaying campaign">
                         <span class="o7-nav-icon" aria-hidden="true">🎲</span><span class="o7-nav-text">Campaign</span><span class="o7-nav-short" aria-hidden="true">Camp</span>
@@ -4572,6 +5347,9 @@ HTML_CLIENT = """<!DOCTYPE html>
                     <a href="/memory" aria-current="page" onclick="event.preventDefault(); navigateToView('/memory');" title="Long-term memory bank">
                         <span class="o7-nav-icon" aria-hidden="true">🧠</span><span class="o7-nav-text">Memory</span><span class="o7-nav-short" aria-hidden="true">Mem</span>
                     </a>
+                    <a href="/biometrics" onclick="event.preventDefault(); navigateToView('/biometrics');" title="Biometric identity registry">
+                        <span class="o7-nav-icon" aria-hidden="true">👁</span><span class="o7-nav-text">Biometrics</span><span class="o7-nav-short" aria-hidden="true">Bio</span>
+                    </a>
                     <a href="/campaign" title="Roleplaying campaign">
                         <span class="o7-nav-icon" aria-hidden="true">🎲</span><span class="o7-nav-text">Campaign</span><span class="o7-nav-short" aria-hidden="true">Camp</span>
                     </a>
@@ -4613,11 +5391,138 @@ HTML_CLIENT = """<!DOCTYPE html>
         </div>
     </div>
 
+    <!-- BIOMETRICS & IDENTITY REGISTRY VIEW -->
+    <div id="view-biometrics" class="o7" style="display: none;">
+        <div class="o7-crt" aria-hidden="true"></div>
+
+        <div class="o7-shell">
+            <header class="o7-topbar">
+                <div class="o7-brand">
+                    <svg class="cog-logo" viewBox="0 0 100 100" aria-hidden="true" focusable="false">
+                        <path d="M50 20c-16.5 0-30 13.5-30 30s13.5 30 30 30 30-13.5 30-30-13.5-30-30-30zm0 10c11 0 20 9 20 20s-9 20-20 20-20-9-20-20 9-20 20-20z"/>
+                        <path d="M50 0l6 14h-12zM50 100l6-14h-12zM0 50l14-6v12zM100 50l-14-6v12zM15 15l10 10-8 8zM85 85l-10-10 8-8zM15 85l10-10-8-8zM85 15l-10 10 8 8z"/>
+                    </svg>
+                    <h1>
+                        Biometric Identity Registry
+                        <span class="o7-brand-sub">Visage, vox, roles &amp; rangefinder calibration</span>
+                    </h1>
+                </div>
+
+                <nav class="o7-nav" aria-label="Terminal sections">
+                    <a href="/" onclick="event.preventDefault(); navigateToView('/');" title="Cogitator terminal">
+                        <span class="o7-nav-icon" aria-hidden="true">▣</span><span class="o7-nav-text">Terminal</span><span class="o7-nav-short" aria-hidden="true">Term</span>
+                    </a>
+                    <a href="/memory" onclick="event.preventDefault(); navigateToView('/memory');" title="Long-term memory bank">
+                        <span class="o7-nav-icon" aria-hidden="true">🧠</span><span class="o7-nav-text">Memory</span><span class="o7-nav-short" aria-hidden="true">Mem</span>
+                    </a>
+                    <a href="/biometrics" aria-current="page" onclick="event.preventDefault(); navigateToView('/biometrics');" title="Biometric identity registry">
+                        <span class="o7-nav-icon" aria-hidden="true">👁</span><span class="o7-nav-text">Biometrics</span><span class="o7-nav-short" aria-hidden="true">Bio</span>
+                    </a>
+                    <a href="/campaign" title="Roleplaying campaign">
+                        <span class="o7-nav-icon" aria-hidden="true">🎲</span><span class="o7-nav-text">Campaign</span><span class="o7-nav-short" aria-hidden="true">Camp</span>
+                    </a>
+                    <button type="button" id="skin-btn-bio" onclick="o7ToggleSkin()" title="Toggle the CRT scanline overlay">
+                        <span class="o7-nav-icon" aria-hidden="true">◐</span><span class="o7-nav-text">CRT</span><span class="o7-nav-short" aria-hidden="true">CRT</span>
+                    </button>
+                </nav>
+            </header>
+
+            <!-- Live Identity & Rangefinder Calibration -->
+            <section class="o7-card" aria-label="Live identity state and ToF calibration">
+                <div class="o7-card-head">
+                    <h2>Live Identity &amp; Rangefinder State</h2>
+                    <div class="o7-card-tools">
+                        <button type="button" class="o7-btn o7-btn-ghost o7-btn-sm" onclick="fetchBiometrics()">Refresh</button>
+                        <button type="button" class="o7-btn o7-btn-primary o7-btn-sm" id="bio-calibrate-tof-btn" onclick="bioCalibrateToF()" title="Step clear of the desk, then measure the empty scene so static furniture never wakes the camera">Calibrate Empty Scene</button>
+                        <button type="button" class="o7-btn o7-btn-ghost o7-btn-sm" onclick="bioResetToF()" title="Clear explicit calibration and return to automatic baseline learning">Reset ToF</button>
+                    </div>
+                </div>
+                <div class="o7-chips">
+                    <div class="o7-chip">
+                        <span class="o7-label">Active Speaker</span>
+                        <span id="bio-active-speaker" class="o7-chip-val">None</span>
+                    </div>
+                    <div class="o7-chip">
+                        <span class="o7-label">Last Face</span>
+                        <span id="bio-last-face" class="o7-chip-val">None</span>
+                    </div>
+                    <div class="o7-chip">
+                        <span class="o7-label">ToF Distance</span>
+                        <span id="bio-tof-dist" class="o7-chip-val">--</span>
+                    </div>
+                    <div class="o7-chip">
+                        <span class="o7-label">Empty Baseline</span>
+                        <span id="bio-tof-base" class="o7-chip-val">Uncalibrated</span>
+                    </div>
+                </div>
+                <p id="bio-models-line" class="o7-label" style="color:var(--ink-3); margin-top:8px;">Models: loading...</p>
+                <p id="bio-enroll-status" class="o7-label" style="color:var(--acc); margin-top:4px; display:none;"></p>
+            </section>
+
+            <!-- Create / Edit Identity Profile -->
+            <section class="o7-card" aria-label="Manage identity role and honorific">
+                <div class="o7-card-head">
+                    <h2>Identity Profiles &amp; Roles</h2>
+                    <span id="bio-profile-count" class="o7-count">[ 0 ]</span>
+                </div>
+                <div class="o7-aux-row">
+                    <label class="o7-sr" for="bio-name-input">Identity name</label>
+                    <input type="text" id="bio-name-input" style="flex: 1 1 160px;" placeholder="Name (e.g. Sean, Ally)">
+                    <label class="o7-sr" for="bio-role-select">Role</label>
+                    <select id="bio-role-select" style="flex: 0 0 130px;">
+                        <option value="owner">Owner</option>
+                        <option value="household">Household</option>
+                        <option value="guest" selected>Guest</option>
+                    </select>
+                    <label class="o7-sr" for="bio-honorific-input">Honorific</label>
+                    <input type="text" id="bio-honorific-input" style="flex: 1 1 160px;" placeholder="Optional honorific (e.g. Master, Lady)">
+                    <button type="button" class="o7-btn o7-btn-primary" onclick="bioSaveProfile()">Save Profile</button>
+                </div>
+                <div id="bio-profiles-list" class="o7-mem-list" style="margin-top:12px;"></div>
+            </section>
+
+            <!-- Diagnostics & Owner-Confirmed Sample Addition -->
+            <div class="o7-mem-grid">
+                <section class="o7-card" aria-label="Test face recognition">
+                    <div class="o7-card-head">
+                        <h2>👁 Test Face (Live Optic)</h2>
+                        <button type="button" class="o7-btn o7-btn-primary o7-btn-sm" id="bio-test-face-btn" onclick="bioTestFace()">Test Face</button>
+                    </div>
+                    <p class="o7-label" style="color:var(--ink-3);">Captures spaced frames, reports raw cosine scores &amp; margins, and lets you manually add a good frame to a profile.</p>
+                    <div id="bio-face-result" class="o7-bio-result" style="display:none; margin-top:8px;"></div>
+                    <div id="bio-face-add-row" class="o7-aux-row" style="display:none; margin-top:8px;">
+                        <select id="bio-face-add-target" style="flex:1 1 140px;"></select>
+                        <button type="button" class="o7-btn o7-btn-ghost o7-btn-sm" onclick="bioAddStagedSample('face')">Add Frame to Profile</button>
+                    </div>
+                </section>
+
+                <section class="o7-card" aria-label="Test voice recognition">
+                    <div class="o7-card-head">
+                        <h2>🎙 Test Voice (Read-Only)</h2>
+                        <div class="o7-card-tools">
+                            <button type="button" class="o7-btn o7-btn-primary o7-btn-sm" id="bio-test-voice-btn" onclick="bioToggleVoiceTest()">Record Test</button>
+                            <label class="o7-btn o7-btn-ghost o7-btn-sm" style="cursor:pointer;">
+                                Upload WAV
+                                <input type="file" id="bio-voice-file" accept=".wav,audio/wav" style="display:none;" onchange="bioUploadVoiceTest(this)">
+                            </label>
+                        </div>
+                    </div>
+                    <p class="o7-label" style="color:var(--ink-3);">Scores a short clip read-only (never touches local mic continuity) and lets you manually add a verified clip to a profile.</p>
+                    <div id="bio-voice-result" class="o7-bio-result" style="display:none; margin-top:8px;"></div>
+                    <div id="bio-voice-add-row" class="o7-aux-row" style="display:none; margin-top:8px;">
+                        <select id="bio-voice-add-target" style="flex:1 1 140px;"></select>
+                        <button type="button" class="o7-btn o7-btn-ghost o7-btn-sm" onclick="bioAddStagedSample('voice')">Add Clip to Profile</button>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </div>
+
 
 <datalist id="trappings-list"></datalist>
 <datalist id="weapons-list"></datalist>
 <datalist id="armour-list"></datalist>
-<script src="/api/app.js?v=2"></script>
+<script src="/api/app.js?v=3"></script>
 </body>
 </html>
 """

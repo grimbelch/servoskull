@@ -19,6 +19,7 @@ import pathlib
 import pickle
 import tempfile
 import threading
+import time
 import numpy as np
 import cv2
 import requests
@@ -610,6 +611,93 @@ def has_profile(name: str) -> bool:
     if not low:
         return False
     return any(n.lower() == low for n in enrolled_names())
+
+
+def profile_stats() -> dict[str, dict[str, int]]:
+    """Return `{name: {'samples': image_count, 'templates': template_count}}` for all face profiles."""
+    if not getattr(config, "COGITATION_SUSPENDED", False):
+        _recover_interrupted_swap(FACES_DIR)
+    stats: dict[str, dict[str, int]] = {}
+    low_to_name: dict[str, str] = {}
+
+    with _db_lock:
+        if not _embeddings_db and MODEL_PATH.exists():
+            load_model(allow_background_retrain=False)
+        for name, vecs in _embeddings_db.items():
+            low = name.lower()
+            low_to_name[low] = name
+            stats[name] = {"samples": 0, "templates": len(vecs)}
+
+    if FACES_DIR.exists():
+        for entry in sorted(FACES_DIR.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir() or entry.name.startswith(".") or entry.name == "Negative":
+                continue
+            img_count = sum(
+                1 for f in entry.iterdir()
+                if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png")
+            )
+            if img_count <= 0:
+                continue
+            name = low_to_name.setdefault(entry.name.lower(), entry.name)
+            entry_stats = stats.setdefault(name, {"samples": 0, "templates": 0})
+            entry_stats["samples"] += img_count
+    return stats
+
+
+def add_face_sample(name: str, frame_bgr: np.ndarray) -> tuple[bool, str]:
+    """Append one owner-confirmed raw un-warped BGR frame to `name`'s face profile and retrain.
+
+    Requires exactly one detectable face passing enrollment quality gates so a
+    multi-person or blurry frame can never poison a profile, and rolls back the
+    saved image if retraining fails.
+    """
+    canonical = config.canonical_identity_name(name)
+    if not canonical:
+        return False, "Invalid name: letters, digits, spaces, hyphens and apostrophes only."
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return False, "Face frame is empty."
+
+    faces = detect_faces(frame_bgr, score_threshold=0.6)
+    if not faces:
+        return False, "No face detected in captured frame."
+    if len(faces) > 1:
+        return False, f"Multiple faces ({len(faces)}) detected — please frame only {canonical} before saving."
+
+    short_edge = min(frame_bgr.shape[0], frame_bgr.shape[1])
+    base_min_iod = float(getattr(config, "FACE_ENROLL_MIN_IOD", 32.0))
+    min_iod = max(18.0, base_min_iod * short_edge / 720.0)
+    ok, metrics = assess_face_quality(frame_bgr, faces[0], min_iod=min_iod, min_sharpness=15.0)
+    if not ok:
+        return False, f"Face frame failed quality check ({metrics.get('reason', 'low_quality')})."
+
+    FACES_DIR.mkdir(parents=True, exist_ok=True)
+    target_dir = FACES_DIR / canonical
+    created_dir = not target_dir.exists()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    pose_tag = metrics.get("pose_bucket") or "center"
+    img_path = target_dir / f"manual_{pose_tag}_{int(time.time() * 1000)}.jpg"
+    try:
+        if not cv2.imwrite(str(img_path), frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+            return False, "Could not encode face sample image."
+        train_res = train()
+        low = (train_res or "").lower()
+        if low.startswith(("training failed", "failed")) or "cleared" in low or not has_profile(canonical):
+            img_path.unlink(missing_ok=True)
+            if created_dir:
+                try:
+                    target_dir.rmdir()
+                except OSError:
+                    pass
+            return False, f"Could not add face sample: {train_res}"
+        return True, f"Added face sample ({pose_tag}, IOD {metrics.get('iod')}px) for {canonical}. {train_res}"
+    except Exception as e:
+        img_path.unlink(missing_ok=True)
+        if created_dir:
+            try:
+                target_dir.rmdir()
+            except OSError:
+                pass
+        return False, f"Error adding face sample: {e}"
 
 
 def train() -> str:

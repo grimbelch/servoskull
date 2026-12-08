@@ -2018,7 +2018,11 @@ def _execute_display_art(search_query: str) -> str:
 
 def _execute_purge_identity(name: str) -> str:
     import shutil
-    from core import face_rec, speaker_id, memory
+    from core import speaker_id, memory
+    try:
+        from core import face_rec
+    except ImportError:
+        face_rec = None
 
     # Re-validated here (not only in the tool handler): this deletes directories
     # named after the caller's input, so it must never see "..", "" or a path.
@@ -2031,8 +2035,9 @@ def _execute_purge_identity(name: str) -> str:
 
     # 1. Purge face recognition data (delete dot-prefixed staging/backup dirs BEFORE live dir)
     face_purged = False
-    if face_rec.FACES_DIR.exists():
-        entries = sorted(face_rec.FACES_DIR.iterdir(), key=lambda p: (not p.name.startswith("."), p.name.lower()))
+    faces_dir = face_rec.FACES_DIR if face_rec is not None else config.data_path("faces")
+    if faces_dir.exists():
+        entries = sorted(faces_dir.iterdir(), key=lambda p: (not p.name.startswith("."), p.name.lower()))
         for entry in entries:
             if not entry.is_dir():
                 continue
@@ -2050,12 +2055,14 @@ def _execute_purge_identity(name: str) -> str:
                 except Exception as e:
                     print(f"[brain] Error deleting face dir for {entry.name}: {e}")
 
-    if face_purged or face_rec.has_profile(name):
+    if face_rec is not None and (face_purged or face_rec.has_profile(name)):
         try:
             face_rec.train()
             purged_parts.append("visage (face) profile")
         except Exception as e:
             print(f"[brain] Error retraining face_rec: {e}")
+    elif face_purged:
+        purged_parts.append("visage (face) profile")
 
     # 2. Purge voice recognition data (delete dot-prefixed staging/backup dirs BEFORE live dir)
     voice_purged = False
@@ -2095,6 +2102,22 @@ def _execute_purge_identity(name: str) -> str:
                     _main_mod.forget_carried_speaker(name)
     except Exception as e:
         print(f"[brain] Error clearing main carried speaker: {e}")
+
+    try:
+        from core import identity
+        identity.forget_identity(name)
+    except Exception as e:
+        print(f"[brain] Error clearing unified identity state: {e}")
+    try:
+        from core import web
+        web.clear_staged_biometrics()
+    except Exception:
+        pass
+    try:
+        if db.delete_identity(name):
+            purged_parts.append("identity registry record")
+    except Exception as e:
+        print(f"[brain] Error purging identity registry for {name}: {e}")
 
     if voice_purged or speaker_id.has_profile(name):
         try:
@@ -2291,13 +2314,36 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
     game_ctx = f"\n\nCURRENT ACTIVE TABLETOP GAME: {active_game}. Please default all dice rolling requests to this game unless the user specifies otherwise."
     
     speaker_ctx = ""
+    ident_row = db.get_identity(speaker_name) if speaker_name else None
     is_owner = config.is_owner_name(speaker_name)
-    if speaker_name and is_owner:
-        speaker_ctx = f"\n\nCURRENT SPEAKER: {speaker_name} (primary owner)."
-    elif speaker_name:
+    ident_role = (
+        "owner"
+        if is_owner
+        else ((ident_row.get("role") if ident_row else None) or "guest")
+    )
+    ident_honorific = (ident_row.get("honorific") or "").strip() if ident_row else ""
+
+    if speaker_name and ident_role == "owner":
+        owner_label = "primary owner" if is_owner else "co-owner"
+        hon_note = f" Preferred honorific: '{ident_honorific}'." if ident_honorific else ""
+        speaker_ctx = f"\n\nCURRENT SPEAKER: {speaker_name} ({owner_label}).{hon_note}"
+    elif speaker_name and ident_role == "household":
+        if ident_honorific:
+            addr_note = f"Address them warmly as '{ident_honorific} {speaker_name}' or by their name '{speaker_name}'."
+        else:
+            addr_note = f"Address them warmly by their name '{speaker_name}', not by the owner's personal honorific."
         speaker_ctx = (
-            f"\n\nCURRENT SPEAKER: {speaker_name} (registered guest/household member, NOT the primary owner). "
-            f"Address them naturally by their name '{speaker_name}', not by the owner's personal honorific."
+            f"\n\nCURRENT SPEAKER: {speaker_name} (registered household member, NOT the primary owner). "
+            f"{addr_note}"
+        )
+    elif speaker_name:
+        if ident_honorific:
+            addr_note = f"Address them respectfully as '{ident_honorific} {speaker_name}' or by their name '{speaker_name}'."
+        else:
+            addr_note = f"Address them naturally by their name '{speaker_name}', not by the owner's personal honorific."
+        speaker_ctx = (
+            f"\n\nCURRENT SPEAKER: {speaker_name} (registered guest, NOT the primary owner). "
+            f"{addr_note}"
         )
     else:
         speaker_ctx = (
@@ -2659,52 +2705,80 @@ def generate_daily_briefing() -> str:
         return f"Warning: Noosphere link degraded. Weather reports: {weather_info}."
 
 
-def generate_morning_greeting(detected_name: str | None) -> str:
-    """Generate a persona-appropriate morning greeting for an identified person or unknown visitor.
+def generate_morning_greeting(detected_name: str | None, *, hour: int | None = None) -> str:
+    """Generate a time-of-day, role-aware greeting for an identified person or unknown visitor.
 
-    If detected_name is provided (e.g. "Sean"), greets them by name.
-    If detected_name is None, greets them as an unrecognized visitor.
+    Uses `hour` (0-23, defaulting to local `datetime.now().hour`) so first arrival
+    in the afternoon or evening is greeted appropriately rather than hardcoding
+    "Good morning", and consults the SQLite `identities` table for household/guest
+    roles and custom honorifics.
     """
     import random
+    hr = datetime.now().hour if hour is None else int(hour)
+    if hr < 12:
+        salutation, period = "Good morning", "morning"
+    elif hr < 17:
+        salutation, period = "Good afternoon", "afternoon"
+    else:
+        salutation, period = "Good evening", "evening"
+
     is_jax = config.get_personality_key() == "jax"
     if detected_name:
         name_clean = detected_name.strip()
-        is_owner = config.is_owner_name(name_clean)
-        if is_jax:
-            greetings = [
-                f"Good morning, {name_clean}! I'm so happy to see you! Ready for a great day!",
-                f"Good morning, {name_clean}! Tail is wagging and I'm ready to help you with anything!",
-                f"Morning, {name_clean}! Hope you slept well! I'm right here by your side!",
-            ]
-        elif is_owner:
+        try:
+            ident_row = db.get_identity(name_clean)
+        except Exception:
+            ident_row = None
+        is_primary_owner = config.is_owner_name(name_clean)
+        is_owner = is_primary_owner or (
+            ident_row is not None and ident_row.get("role") == "owner"
+        )
+        role = "owner" if is_owner else ((ident_row.get("role") if ident_row else None) or "guest")
+        honorific = ((ident_row.get("honorific") or "").strip() if ident_row else "")
+        if is_primary_owner and not honorific:
             honorific = (
                 (config._OWNER_PROFILE or {}).get("honorific")
                 or (config._OWNER_PROFILE or {}).get("title")
                 or "Master"
             ).strip()
-            addressed = f"{honorific} {name_clean}" if honorific else name_clean
+        addressed = f"{honorific} {name_clean}" if honorific else name_clean
+
+        if is_jax:
+            day_word = "day" if period == "morning" else period
             greetings = [
-                f"Good morning, {addressed}. The Omnissiah's light shines upon a new day. All machine spirits stand ready for your commands.",
-                f"Greetings, {addressed}. Morning telemetry is nominal. The machine spirit observes your return to the cogitator.",
-                f"Good morning, {name_clean}. Rangefinder telemetry confirmed your approach. How may this unit assist you today?",
+                f"{salutation}, {name_clean}! I'm so happy to see you! Ready for a great {day_word}!",
+                f"{salutation}, {name_clean}! Tail is wagging and I'm ready to help you with anything!",
+                f"{salutation}, {name_clean}! So glad you're here! I'm right here by your side!",
+            ]
+        elif role == "owner":
+            greetings = [
+                f"{salutation}, {addressed}. The Omnissiah's light shines upon this {period}. All machine spirits stand ready for your commands.",
+                f"Greetings, {addressed}. {period.capitalize()} telemetry is nominal. The machine spirit observes your return to the cogitator.",
+                f"{salutation}, {addressed}. Rangefinder telemetry confirmed your approach. How may this unit assist you?",
+            ]
+        elif role == "household":
+            greetings = [
+                f"{salutation}, {addressed}. Household biometrics confirmed. The cogitator welcomes your presence.",
+                f"Greetings, {addressed}. {period.capitalize()} telemetry is nominal. How may this unit assist you?",
             ]
         else:
             greetings = [
-                f"Good morning, {name_clean}. Biometric scan confirmed your identity. All machine spirits stand ready.",
-                f"Greetings, {name_clean}. Morning telemetry is nominal. How may this unit assist you today?",
+                f"{salutation}, {addressed}. Biometric scan confirmed your identity. All machine spirits stand ready.",
+                f"Greetings, {addressed}. {period.capitalize()} telemetry is nominal. How may this unit assist you?",
             ]
         return random.choice(greetings)
     else:
         if is_jax:
+            day_word = "day" if period == "morning" else period
             greetings = [
-                "Good morning! Hello there! I'm Jax! Happy to meet you!",
-                "Good morning, friend! I'm right here, ready to help!",
-                "Hello! Good morning! Hope you have a wonderful day!",
+                f"{salutation}! Hello there! I'm Jax! Happy to meet you!",
+                f"{salutation}, friend! I'm right here, ready to help!",
+                f"Hello! {salutation}! Hope you have a wonderful {day_word}!",
             ]
         else:
             greetings = [
-                "Good morning. Rangefinder optics detect an unrecognized biological entity. State your identity and purpose before the machine spirit.",
-                "Good morning, visitor. Biometric scan indicates an uncatalogued profile near the cogitator console. Identify yourself.",
-                "Greetings, unidentified unit. The servoskull observes your presence. Please state your designation.",
+                f"{salutation}. Rangefinder optics detect an unrecognized biological entity. State your identity and purpose before the machine spirit.",
+                f"{salutation}, visitor. Biometric scan indicates an uncatalogued profile near the cogitator console. Identify yourself.",
+                f"{salutation}, unidentified unit. The servoskull observes your presence. Please state your designation.",
             ]
         return random.choice(greetings)

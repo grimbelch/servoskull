@@ -371,12 +371,18 @@ _BARGE_IN_RECENT_SECS = 30.0
 _barge_in_at = 0.0
 
 
-def _carry_speaker_forward(speaker_name: str | None, *, rejected: bool = False) -> str | None:
+def _carry_speaker_forward(
+    speaker_name: str | None,
+    *,
+    rejected: bool = False,
+    refresh: bool = True,
+) -> str | None:
     """Reuse the last identified speaker when this turn was too short/ambiguous to judge.
 
     Respects a decisive rejection (`rejected=True`): clears `_last_identified` and
     returns None so a stranger speaking within 90s is never attributed to the
-    previous speaker.
+    previous speaker. Passing `refresh=False` returns an already-carried name
+    without artificially extending `_last_identified`'s timestamp.
     """
     global _last_identified
     if rejected:
@@ -384,7 +390,8 @@ def _carry_speaker_forward(speaker_name: str | None, *, rejected: bool = False) 
         return None
     now = time.time()
     if speaker_name:
-        _last_identified = (speaker_name, now)
+        if refresh:
+            _last_identified = (speaker_name, now)
         return speaker_name
     if _last_identified is not None:
         name, when = _last_identified
@@ -400,6 +407,22 @@ def forget_carried_speaker(name: str) -> None:
     global _last_identified
     if _last_identified and name and _last_identified[0].lower() == name.lower():
         _last_identified = None
+
+
+def clear_carried_speaker() -> None:
+    """Drop the in-memory carried speaker unconditionally (e.g. on ToF departure)."""
+    global _last_identified
+    _last_identified = None
+
+
+def _on_tof_departure() -> None:
+    """Clear both RAM and speaker_id continuity layers when the desk empties."""
+    clear_carried_speaker()
+    try:
+        from core import speaker_id
+        speaker_id.clear_continuity()
+    except Exception as e:
+        print(f"[skull] Could not clear speaker_id continuity on departure: {e}")
 
 
 def is_speech_active() -> bool:
@@ -924,7 +947,7 @@ def _maintenance_prompt(action: str, arg: str | None = None) -> str:
     return f"Master, confirm {label} of this unit? Speak yes to proceed."
 
 
-def _run_voice_enrollment(name: str, on_wake) -> None:
+def _run_voice_enrollment(name: str, on_wake) -> str:
     from core import speaker_id
     eyes.on()
     intro = (
@@ -943,12 +966,143 @@ def _run_voice_enrollment(name: str, on_wake) -> None:
         else "The voice imprint rite has failed. Existing archives remain intact."
     )
     _speak_interruptible(tts.synthesize(done_line), on_wake)
+    return result
+
+
+def _run_web_biometrics_enroll(kind: str, name: str, *, token: int | None = None) -> None:
+    """Execute a Web Remote queued face/voice enrollment exclusively on the main loop.
+
+    Uses blocking TTS playback (never opening a barge-in mic stream) and runs
+    outside any brain turn, reminder, or announcement so audio/camera never collide.
+    """
+    from core import speaker_id, web
+
+    def _say_blocking(text: str) -> None:
+        if not text:
+            return
+        try:
+            audio.play_wav_bytes(tts.synthesize(text), output_device=config.VOICE_OUTPUT_DEVICE)
+        except Exception as e:
+            print(f"[skull] Enrollment TTS error: {e}")
+
+    result = ""
+    ok = False
+    try:
+        watchdog.beat()
+        set_speech_active(True)
+        spotify_ctrl.duck()
+        eyes.on()
+        if kind == "voice":
+            intro = (
+                f"Okay, let's learn {name}'s voice! Answer {speaker_id.VOICE_ENROLLMENT_PROMPT_COUNT} quick questions in full sentences."
+                if _is_dog()
+                else f"Voice imprint protocol for {name}. Answer {speaker_id.VOICE_ENROLLMENT_PROMPT_COUNT} inquiries in full sentences."
+            )
+            _say_blocking(intro)
+            result = speaker_id.register_voice(name)
+            low = (result or "").lower()
+            ok = "registration complete" in low and "failed" not in low
+            done_line = (
+                f"All done! I'll recognize {name}'s voice now!" if _is_dog()
+                else f"Voice imprint for {name} is sealed in the archives."
+            ) if ok else (
+                "Hmm, I didn't get enough clear audio. Let's try again in a bit!" if _is_dog()
+                else "The voice imprint rite has failed. Existing archives remain intact."
+            )
+            _say_blocking(done_line)
+        else:
+            intro = (
+                f"Let's learn {name}'s face! Look at my camera and follow my cues."
+                if _is_dog()
+                else f"Visage calibration initiated for {name}. Stand before my ocular sensor."
+            )
+            _say_blocking(intro)
+            result = camera.register_face(name)
+            low = (result or "").lower()
+            ok = "registered successfully" in low and "failed" not in low
+            done_line = (
+                f"Got it! I'll recognize {name}'s face now!" if _is_dog()
+                else f"Visage calibration for {name} is sealed in the archives."
+            ) if ok else (
+                "I couldn't get enough clear photos. Let's try again with better light!" if _is_dog()
+                else "Visage calibration failed. Existing archives remain intact."
+            )
+            _say_blocking(done_line)
+
+        print(f"[skull] Web {kind} enrollment ({name}): {result}")
+        if ok:
+            try:
+                db.upsert_identity(name)
+            except Exception:
+                pass
+    except Exception as e:
+        result = f"{kind.capitalize()} enrollment error: {e}"
+        ok = False
+        print(f"[skull] Web {kind} enrollment error: {e}")
+    finally:
+        eyes.off()
+        set_speech_active(False)
+        spotify_ctrl.restore()
+        web.finish_biometrics_enroll_job(ok, result, token=token)
+        watchdog.beat()
+
+
+def _cleanup_expired_maintenance(
+    pending: tuple[str, str | None, float] | None,
+    *,
+    now: float | None = None,
+) -> tuple[str, str | None, float] | None:
+    """Expire an unanswered maintenance/eye-code confirmation prompt cleanly.
+
+    Returns `pending` unchanged if still active, or `None` after clearing eye
+    LEDs, confirmation code, and display state once `now > expires_at`.
+    """
+    if pending is None:
+        return None
+    t = time.time() if now is None else float(now)
+    action, arg, expires_at = pending
+    if t <= float(expires_at):
+        return pending
+    print(f"[skull] Pending {action}{f' ({arg})' if arg else ''} confirmation expired without reply.")
+    try:
+        eyes.set_confirming(None)
+    except Exception:
+        pass
+    if action in _EYE_CODE_ACTIONS:
+        try:
+            from core import web
+            web.clear_confirm_code()
+        except Exception:
+            pass
+    try:
+        display.idle()
+    except Exception:
+        pass
+    return None
+
+
+def _should_defer_unprompted_speech(
+    pending: tuple[str, str | None, float] | None,
+    *,
+    skip_wake_word: bool,
+    now: float | None = None,
+) -> bool:
+    """True only when an active confirmation prompt is immediately listening for its reply.
+
+    Never defers unprompted speech while idle in `wait_for_wake_word()` (`skip_wake_word=False`)
+    so announcements can never livelock against `_idle_and_reminder_watcher`.
+    """
+    if not pending or not skip_wake_word:
+        return False
+    t = time.time() if now is None else float(now)
+    return t <= float(pending[2])
 
 
 def _run_maintenance(action: str, arg: str | None, on_wake) -> None:
     """Announce and carry out a confirmed update, reboot, shutdown, purge, or profile overwrite."""
     if action == "purge":
-        result = brain._execute_purge_identity(arg)
+        from core import web
+        result = web.run_under_bio_op("purge", lambda: brain._execute_purge_identity(arg))
         print(f"[skull] {result}")
         try:
             eyes.on()
@@ -1086,17 +1240,27 @@ _morning_briefing_offer_pending = threading.Event()
 
 
 def _morning_greeting_watcher() -> None:
-    """Background loop checking rangefinder distance outside sleep hours.
+    """Background loop for all-day ToF presence/departure tracking and daily arrival greeting.
 
-    If a target is within MORNING_GREETING_DISTANCE_CM, a face is visible and the morning
-    greeting has not yet fired today, identifies the person, delivers a greeting and
-    hands off to the main loop to offer the daily briefing.
+    Runs continuously after startup:
+      1. Feeds live VL53L1X readings into `identity.update_tof(cm)` ALL DAY (even
+         during sleep hours and after today's greeting has fired) so sustained
+         physical departure clears voice and face continuity.
+      2. Outside sleep hours, if today's greeting has not yet fired, wakes the
+         camera only on a ToF arrival edge (or first presence check of the day),
+         auto-learns static empty furniture via `identity.note_empty_scene(cm)` so
+         empty chairs never wake the camera repeatedly, and delivers a time-of-day
+         greeting plus daily briefing handoff once a face is seen.
     """
     global _last_morning_greeting_date, _startup_complete
     threshold = float(config.MORNING_GREETING_DISTANCE_CM)
-    print(f"[morning] Proximity morning greeting watcher active (outside sleep hours, <= {threshold:.0f} cm)")
+    print(f"[morning] Proximity presence & arrival greeting watcher active (<= {threshold:.0f} cm)")
     closest_cm: float | None = None
     last_report = time.time()
+    checked_current_presence = False
+    last_day_str: str | None = None
+    next_camera_check_at = 0.0
+    blank_backoff_secs = 60.0
     while True:
         time.sleep(0.5)
         try:
@@ -1104,12 +1268,30 @@ def _morning_greeting_watcher() -> None:
                 continue
 
             from datetime import datetime
+            from core import identity, proximity, quiet
+
+            # 1. Always update ToF arrival/departure state (all day, including after greeting).
+            if proximity.available():
+                cm = proximity.get_latest_distance_cm()
+                tof_event = identity.update_tof(cm)
+            else:
+                cm = None
+                tof_event = None
+
             now = datetime.now()
-            from core import quiet
+            today_str = now.strftime("%Y-%m-%d")
+            if today_str != last_day_str:
+                last_day_str = today_str
+                checked_current_presence = False
+            if tof_event in ("arrived", "departed"):
+                checked_current_presence = False
+
             if quiet.is_in_sleep_hours():
                 continue
 
-            today_str = now.strftime("%Y-%m-%d")
+            from core import web as _web
+            if getattr(config, "COGITATION_SUSPENDED", False) or _web.is_biometrics_busy():
+                continue
 
             with _morning_greeting_lock:
                 if _last_morning_greeting_date is None:
@@ -1117,30 +1299,56 @@ def _morning_greeting_watcher() -> None:
                 if _last_morning_greeting_date == today_str:
                     continue
 
-            from core import proximity
-
-            cm = proximity.get_latest_distance_cm()
             if cm is not None and cm > 0 and (closest_cm is None or cm < closest_cm):
                 closest_cm = cm
             if time.time() - last_report >= 1800:
                 closest = f"{closest_cm:.0f} cm" if closest_cm is not None else "no readings"
-                print(f"[morning] Still waiting for morning target — closest in last 30 min: {closest} (threshold {threshold:.0f} cm)")
+                print(f"[morning] Still waiting for arrival target — closest in last 30 min: {closest} (threshold {threshold:.0f} cm)")
                 closest_cm = None
                 last_report = time.time()
+
             if cm is None or cm <= 0 or cm > threshold:
                 continue
 
-            from core import camera, brain, web
-            _, detected_name, face_found = camera.capture_and_identify()
-
-            if not face_found:
-                # Rangefinder was triggered by a static object (desk/chair/monitor).
-                # Re-check in 5 minutes (300s) when no face is present.
-                print(f"[morning] Target at {cm:.0f} cm but no face in frame — rechecking in 5 min.")
-                time.sleep(300.0)
+            mono_now = time.monotonic()
+            should_check = (tof_event == "arrived") or (
+                identity.is_present() and not checked_current_presence
+            )
+            if not should_check or mono_now < next_camera_check_at:
                 continue
 
-            if not detected_name:
+            checked_current_presence = True
+
+            from core import camera, brain, web
+            frame, matches, face_found = camera.capture_and_identify_all()
+            detected_name, extra_names = camera._format_accepted_names(matches)
+
+            if frame is None or camera.is_frame_blank(frame):
+                # Camera unavailable OR dark/covered frame: never learn an empty-scene
+                # baseline from a frame we could not inspect. Back off 60s -> 300s.
+                next_camera_check_at = mono_now + blank_backoff_secs
+                blank_backoff_secs = min(blank_backoff_secs * 2.0, 300.0)
+                checked_current_presence = False
+                continue
+
+            blank_backoff_secs = 60.0
+
+            if not face_found:
+                # Rangefinder saw static furniture (desk/chair/monitor); record empty-scene
+                # baseline so static chairs stop waking the camera until an arrival delta occurs.
+                changed = identity.note_empty_scene(cm)
+                next_camera_check_at = mono_now + 10.0
+                if changed:
+                    print(f"[morning] Target at {cm:.0f} cm had no face — learned empty-scene baseline {cm:.0f} cm.")
+                else:
+                    print(f"[morning] Target at {cm:.0f} cm had no face — suppressing re-checks until departure/arrival.")
+                continue
+
+            identity.note_person_present(cm)
+            if detected_name:
+                if not extra_names and len(matches) == 1 and matches[0].accepted:
+                    identity.record_face_seen(detected_name)
+            else:
                 from core import face_rec
                 if not face_rec.has_profiles():
                     # Uncalibrated unit (zero face profiles enrolled): default to the configured
@@ -1151,12 +1359,12 @@ def _morning_greeting_watcher() -> None:
                 else:
                     print("[morning] Face detected but did not match any enrolled profile — greeting as visitor.")
 
-            print(f"[morning] Morning target identified as '{detected_name}' at {cm:.1f} cm (<= {threshold:.0f} cm) — delivering morning greeting...")
+            print(f"[morning] Arrival target identified as '{detected_name}' at {cm:.1f} cm (<= {threshold:.0f} cm) — delivering greeting...")
 
-            greeting_text = brain.generate_morning_greeting(detected_name)
-            print(f"[morning] Morning greeting ({detected_name}): {greeting_text}")
+            greeting_text = brain.generate_morning_greeting(detected_name, hour=now.hour)
+            print(f"[morning] Arrival greeting ({detected_name}): {greeting_text}")
 
-            # Mark today's morning greeting as delivered (persisted across restarts).
+            # Mark today's arrival greeting as delivered (persisted across restarts).
             with _morning_greeting_lock:
                 _last_morning_greeting_date = today_str
             try:
@@ -1819,6 +2027,8 @@ def main():
     brain.register_overwrite_voice_cb(lambda name: request_maintenance("overwrite_voice", name))
     brain.register_forget_carried_speaker_cb(forget_carried_speaker)
     brain.register_switch_personality_cb(switch_personality)
+    from core import identity
+    identity.register_departure_cb(_on_tof_departure)
 
     # Restore the last volume asked for (50% the first time)
     try:
@@ -1857,6 +2067,8 @@ def main():
     ambient_music.start()
     from core import web
 
+    web.set_biometrics_runner_active(True)
+    web.register_purge_request_cb(lambda name: request_maintenance("purge", name))
     web.start()
     watchdog.start()
     print(f"[skull] {config.SKULL_NAME} online.")
@@ -1975,24 +2187,59 @@ def main():
 
             ambient_music.register_on_wake_cb(on_wake)
 
+            # Expire any unanswered maintenance / eye-code prompt right away so its
+            # eye indicator, confirmation code, and announcement gate never stick.
+            _pending_maintenance = _cleanup_expired_maintenance(_pending_maintenance)
+
+            # ── 00. Web Remote biometric enrollment & eye-code purge requests ────
+            # Handled BEFORE reminders, announcements, briefing offers, and wake-word
+            # listening so guided enrollment / eye-code prompts never collide with
+            # unprompted speech or barge-in mic capture.
+            from core import web
+            if not skip_wake_word and not _pending_maintenance:
+                _bio_job = web.pop_biometrics_enroll_job()
+                if _bio_job is not None:
+                    _bio_tok, _bio_kind, _bio_name = _bio_job
+                    _run_web_biometrics_enroll(_bio_kind, _bio_name, token=_bio_tok)
+                    continue
+
+            _oob_maint = _take_maintenance_request()
+            if _oob_maint is not None:
+                _req_action, _req_arg = _oob_maint
+                _ttl = _EYE_CODE_CONFIRM_SECS if _req_action in _EYE_CODE_ACTIONS else _MAINT_CONFIRM_SECS
+                _pending_maintenance = (_req_action, _req_arg, time.time() + _ttl)
+                eyes.set_confirming(_pending_maintenance[2])
+                _arm_eye_code_if_needed(_req_action)
+                try:
+                    set_speech_active(True)
+                    eyes.on()
+                    _speak_interruptible(tts.synthesize(_maintenance_prompt(_req_action, _req_arg)), on_wake)
+                except Exception:
+                    set_speech_active(False)
+                skip_wake_word = True
+                skip_ack = True
 
             # ── 0. Unprompted speech ─────────────────────────────────────────────
             # Warnings, reminders, printer events, hymn snippets and camera
             # observations all arrive through the announcements queue (from their own
             # threads) and are spoken here, in priority order, never during a turn.
-            for _rem in reminders.get_due():
-                reminders.announce_due(_rem)
-            _queued = announcements.drain()
-            for _i, _ann in enumerate(_queued):
-                if _deliver(_ann, on_wake):
-                    # The wake word cut in: stop announcing and listen. The rest go
-                    # back on the queue rather than being spoken over the command.
-                    skip_wake_word = True
-                    announcements.requeue(_queued[_i + 1:])
-                    break
+            _defer_unprompted = _should_defer_unprompted_speech(
+                _pending_maintenance, skip_wake_word=skip_wake_word
+            )
+            if not _defer_unprompted:
+                for _rem in reminders.get_due():
+                    reminders.announce_due(_rem)
+                _queued = announcements.drain()
+                for _i, _ann in enumerate(_queued):
+                    if _deliver(_ann, on_wake):
+                        # The wake word cut in: stop announcing and listen. The rest go
+                        # back on the queue rather than being spoken over the command.
+                        skip_wake_word = True
+                        announcements.requeue(_queued[_i + 1:])
+                        break
 
             # ── 0a2. Offer the briefing after a proximity morning greeting ──────────
-            if _morning_briefing_offer_pending.is_set():
+            if not _defer_unprompted and _morning_briefing_offer_pending.is_set():
                 _morning_briefing_offer_pending.clear()
                 if brain.is_daily_briefing_due() and not _briefing_offered:
                     _briefing_offered = True
@@ -2014,13 +2261,13 @@ def main():
                     continue
 
             # Check for web command
-            from core import web
             web_item = web.get_queued_command()
             web_wake = web.pop_wake_request()
 
             run_brain = False
             from_web = False
             speaker_rejected = False
+            _id_refresh = True
             _turn_wake_wav = None
             if web_item:
                 wake_word.clear_last_wake_audio()
@@ -2348,11 +2595,17 @@ def main():
                     _spk_thread.join(timeout=10.0)
                     _res = _spk_result[0]
                     if _res is not None:
-                        speaker_name = _res.name
+                        from core import identity as _identity, proximity as _proximity
+                        _tof_cm = _proximity.get_latest_distance_cm() if _proximity.available() else None
+                        speaker_name, _id_reason = _identity.apply_voice_result(_res, tof_cm=_tof_cm)
                         speaker_rejected = (_res.status == "reject")
+                        _id_refresh = _id_reason in ("voice_accept", "voice_face_confirmed")
+                        if _id_reason == "voice_face_confirmed":
+                            print(f"[skull] Confirmed borderline voice '{speaker_name}' via recent face match.")
                     else:
                         speaker_name = None
                         speaker_rejected = False
+                        _id_refresh = True
                 except Exception as e:
                     print(f"[skull] STT error: {e}")
                     _explain_stt_failure(e)
@@ -2364,7 +2617,7 @@ def main():
                     continue
 
             if not from_web:
-                speaker_name = _carry_speaker_forward(speaker_name, rejected=speaker_rejected)
+                speaker_name = _carry_speaker_forward(speaker_name, rejected=speaker_rejected, refresh=_id_refresh)
             spk_label = speaker_name if speaker_name else "User"
             print(f"[skull] Heard ({spk_label}): {user_text}")
 

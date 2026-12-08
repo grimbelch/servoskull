@@ -1,6 +1,8 @@
 import sqlite3
 import json
+import re
 import threading
+import time
 from typing import Optional
 from core import config
 
@@ -60,6 +62,15 @@ def init_db():
             CREATE TABLE IF NOT EXISTS kv_store (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS identities (
+                canonical_key TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'guest',
+                honorific TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL DEFAULT 0
             )
         """)
     _check_schema_upgrades(conn)
@@ -419,3 +430,160 @@ def kv_set(key: str, value):
     conn = _get_conn()
     with conn:
         conn.execute("INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)", (key, json.dumps(value)))
+
+
+# ── Identities Registry API ─────────────────────────────────────────────────
+
+VALID_IDENTITY_ROLES = ("owner", "household", "guest")
+_MAX_HONORIFIC_LEN = 40
+_HONORIFIC_ALLOWED_RE = re.compile(r"[^A-Za-z0-9 .'\-]")
+
+
+def _ensure_identities_table(conn) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS identities (
+            canonical_key TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'guest',
+            honorific TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL DEFAULT 0
+        )
+    """)
+
+
+def _clean_honorific(raw: Optional[str]) -> str:
+    text = re.sub(r"\s+", " ", str(raw or "")).strip()
+    text = _HONORIFIC_ALLOWED_RE.sub("", text).strip()
+    return text[:_MAX_HONORIFIC_LEN].strip()
+
+
+def upsert_identity(
+    name: str,
+    *,
+    role: Optional[str] = None,
+    honorific: Optional[str] = None,
+) -> dict:
+    """Create or update a biometric identity record (canonical name, role, honorific).
+
+    Validates `name` via `config.canonical_identity_name` and enforces
+    `role in ('owner', 'household', 'guest')`. Passing `role=None` or
+    `honorific=None` preserves any existing value (defaulting new records to
+    'owner' if `config.is_owner_name(name)` else 'guest', and empty honorific).
+    """
+    canonical = config.canonical_identity_name(name)
+    if not canonical:
+        raise ValueError(
+            "Invalid identity name: letters, digits, spaces, hyphens and apostrophes only."
+        )
+    key = canonical.lower()
+    conn = _get_conn()
+    with conn:
+        _ensure_identities_table(conn)
+        existing = conn.execute(
+            "SELECT display_name, role, honorific FROM identities WHERE canonical_key = ?",
+            (key,),
+        ).fetchone()
+
+        if role is not None:
+            norm_role = str(role).strip().lower()
+            if norm_role not in VALID_IDENTITY_ROLES:
+                raise ValueError(f"Invalid role '{role}'. Must be one of: {', '.join(VALID_IDENTITY_ROLES)}.")
+            final_role = norm_role
+        elif existing is not None:
+            final_role = existing["role"]
+        else:
+            final_role = "owner" if config.is_owner_name(canonical) else "guest"
+
+        if honorific is not None:
+            final_honorific = _clean_honorific(honorific)
+        elif existing is not None:
+            final_honorific = existing["honorific"]
+        else:
+            final_honorific = ""
+
+        now = time.time()
+        conn.execute(
+            """
+            INSERT INTO identities (canonical_key, display_name, role, honorific, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(canonical_key) DO UPDATE SET
+                display_name = excluded.display_name,
+                role = excluded.role,
+                honorific = excluded.honorific,
+                updated_at = excluded.updated_at
+            """,
+            (key, canonical, final_role, final_honorific, now),
+        )
+    return {
+        "canonical_key": key,
+        "display_name": canonical,
+        "role": final_role,
+        "honorific": final_honorific,
+        "updated_at": now,
+    }
+
+
+def get_identity(name: Optional[str]) -> Optional[dict]:
+    """Look up a stored identity record by name (case-insensitive), or None."""
+    key = (name or "").strip().lower()
+    if not key:
+        return None
+    conn = _get_conn()
+    try:
+        row = conn.execute(
+            "SELECT canonical_key, display_name, role, honorific, updated_at "
+            "FROM identities WHERE canonical_key = ?",
+            (key,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if not row:
+        return None
+    return {
+        "canonical_key": row["canonical_key"],
+        "display_name": row["display_name"],
+        "role": row["role"],
+        "honorific": row["honorific"],
+        "updated_at": float(row["updated_at"]),
+    }
+
+
+def list_identities() -> list[dict]:
+    """Return all stored identity records ordered owner -> household -> guest, then A-Z."""
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT canonical_key, display_name, role, honorific, updated_at
+            FROM identities
+            ORDER BY
+                CASE role WHEN 'owner' THEN 0 WHEN 'household' THEN 1 ELSE 2 END,
+                LOWER(display_name) ASC
+            """
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [
+        {
+            "canonical_key": r["canonical_key"],
+            "display_name": r["display_name"],
+            "role": r["role"],
+            "honorific": r["honorific"],
+            "updated_at": float(r["updated_at"]),
+        }
+        for r in rows
+    ]
+
+
+def delete_identity(name: Optional[str]) -> bool:
+    """Delete an identity record by name (case-insensitive). Returns True if deleted."""
+    key = (name or "").strip().lower()
+    if not key:
+        return False
+    conn = _get_conn()
+    try:
+        with conn:
+            cursor = conn.execute("DELETE FROM identities WHERE canonical_key = ?", (key,))
+            return cursor.rowcount > 0
+    except sqlite3.OperationalError:
+        return False

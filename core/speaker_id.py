@@ -149,6 +149,8 @@ class SpeakerResult:
     voiced_secs: float
     reason: str
     carried: bool = False
+    lean_name: str | None = None
+    carried_at: float | None = None
 
 
 def active_model_name() -> str:
@@ -698,6 +700,11 @@ def _forget_confident() -> None:
             pass
 
 
+def clear_continuity() -> None:
+    """Publicly clear carried-over voice continuity (e.g. on sustained ToF departure)."""
+    _forget_confident()
+
+
 def forget_speaker(name: str) -> None:
     """Drop the carried-over identification if it names `name` (case-insensitive)."""
     with _model_lock:
@@ -761,6 +768,81 @@ def has_profile(name: str) -> bool:
     if not low:
         return False
     return any(n.lower() == low for n in enrolled_names())
+
+
+def profile_stats() -> dict[str, dict[str, int]]:
+    """Return `{name: {'samples': wav_count, 'templates': template_count}}` for all voice profiles."""
+    if not getattr(config, "COGITATION_SUSPENDED", False):
+        _recover_interrupted_swap(VOICES_DIR)
+    stats: dict[str, dict[str, int]] = {}
+    low_to_name: dict[str, str] = {}
+
+    with _model_lock:
+        if not _speaker_models and MODEL_PATH.exists():
+            load_model(allow_background_retrain=False)
+        for name, vecs in _speaker_models.items():
+            low = name.lower()
+            low_to_name[low] = name
+            stats[name] = {"samples": 0, "templates": len(vecs)}
+
+    if VOICES_DIR.exists():
+        for d in sorted(VOICES_DIR.iterdir(), key=lambda p: p.name.lower()):
+            if not d.is_dir() or d.name.startswith(".") or d.name == "debug_faces":
+                continue
+            wav_count = sum(1 for f in d.iterdir() if f.is_file() and f.suffix.lower() == ".wav")
+            if wav_count <= 0:
+                continue
+            name = low_to_name.setdefault(d.name.lower(), d.name)
+            entry = stats.setdefault(name, {"samples": 0, "templates": 0})
+            entry["samples"] += wav_count
+    return stats
+
+
+def add_voice_sample(name: str, wav_bytes: bytes) -> tuple[bool, str]:
+    """Append one owner-confirmed WAV sample to `name`'s voice profile and retrain.
+
+    Rejects clips with < 1.0 s of Silero-VAD voiced speech and rolls back the
+    new file if retraining fails so the existing gallery is never degraded.
+    """
+    canonical = config.canonical_identity_name(name)
+    if not canonical:
+        return False, "Invalid name: letters, digits, spaces, hyphens and apostrophes only."
+    if not wav_bytes or len(wav_bytes) < 100:
+        return False, "Audio sample is empty or too short."
+
+    try:
+        _, secs = _extract_voiced_pcm(wav_bytes)
+    except Exception as e:
+        return False, f"Could not decode audio sample: {e}"
+    if secs < 1.0:
+        return False, f"Audio sample had only {secs:.2f}s of voiced speech (need >= 1.0s)."
+
+    VOICES_DIR.mkdir(parents=True, exist_ok=True)
+    target_dir = VOICES_DIR / canonical
+    created_dir = not target_dir.exists()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    sample_path = target_dir / f"manual_{int(time.time() * 1000)}.wav"
+    try:
+        sample_path.write_bytes(wav_bytes)
+        train_res = train_speaker_model()
+        low = (train_res or "").lower()
+        if low.startswith(("failed", "training failed")) or not has_profile(canonical):
+            sample_path.unlink(missing_ok=True)
+            if created_dir:
+                try:
+                    target_dir.rmdir()
+                except OSError:
+                    pass
+            return False, f"Could not add voice sample: {train_res}"
+        return True, f"Added voice sample ({secs:.1f}s voiced) for {canonical}. {train_res}"
+    except Exception as e:
+        sample_path.unlink(missing_ok=True)
+        if created_dir:
+            try:
+                target_dir.rmdir()
+            except OSError:
+                pass
+        return False, f"Error adding voice sample: {e}"
 
 
 def _has_voice_samples() -> bool:
@@ -1211,15 +1293,24 @@ def identify_speaker_result(
     band = float(getattr(config, "SPEAKER_AMBIGUITY_BAND", 0.10))
     min_margin = float(getattr(config, "SPEAKER_ID_MARGIN", 0.06))
 
-    def _abstain(reason: str, score: float | None, secs: float) -> SpeakerResult:
+    def _abstain(
+        reason: str,
+        score: float | None,
+        secs: float,
+        *,
+        lean_name: str | None = None,
+    ) -> SpeakerResult:
         if update_continuity:
             with _model_lock:
                 lc = _last_confident
             if lc and time.time() - lc[1] < _CONTINUITY_SECS:
                 print(f"[speaker_id] {reason} ({secs:.2f}s) — keeping recent speaker '{lc[0]}'")
-                return SpeakerResult("abstain", lc[0], score, secs, reason, carried=True)
+                return SpeakerResult(
+                    "abstain", lc[0], score, secs, reason,
+                    carried=True, lean_name=lean_name, carried_at=lc[1],
+                )
         print(f"[speaker_id] {reason} ({secs:.2f}s) — abstain (unknown)")
-        return SpeakerResult("abstain", None, score, secs, reason, carried=False)
+        return SpeakerResult("abstain", None, score, secs, reason, carried=False, lean_name=lean_name)
 
     def _handle_model_mismatch(secs: float) -> SpeakerResult:
         global _retrain_attempted_for
@@ -1356,7 +1447,8 @@ def identify_speaker_result(
         if best_score is not None and best_score >= thr and margin is not None and margin < min_margin:
             return _abstain("low_margin", best_score, cmd_secs)
         if best_score is not None and best_score >= thr - band:
-            return _abstain("borderline", best_score, cmd_secs)
+            clean_lean = best_name if (best_name is not None and (margin is None or margin >= min_margin)) else None
+            return _abstain("borderline", best_score, cmd_secs, lean_name=clean_lean)
         return _abstain("short_low_score", best_score, cmd_secs)
     except Exception as e:
         print(f"[speaker_id] Speaker identification error: {e}")
@@ -1424,6 +1516,7 @@ def register_voice(name: str) -> str:
         _vad = vad.load() if config.VAD_ENABLED else None
 
         for i, q in enumerate(questions):
+            _beat_watchdog_if_main()
             try:
                 prompt_wav = tts.synthesize(q)
                 audio.play_wav_bytes(prompt_wav, output_device=config.VOICE_OUTPUT_DEVICE)
@@ -1501,6 +1594,11 @@ def register_voice(name: str) -> str:
         swapped = False
         if backup_dir and backup_dir.exists():
             shutil.rmtree(backup_dir, ignore_errors=True)
+        try:
+            from core import db
+            db.upsert_identity(name)
+        except Exception:
+            pass
         return f"Voice registration complete for {name} ({usable_samples} samples). {train_result}"
     except Exception as e:
         if swapped and target_dir is not None:
