@@ -298,14 +298,14 @@ git clone <your-repo-url> ~/Servoskull
 
 # Option B — copy from your Mac over the network:
 #   (run this ON YOUR MAC, from the project folder)
-#   rsync -av --exclude '.venv' --exclude '.git' "./" <user>@omega7.local:~/Servocore/
+#   rsync -av --exclude '.venv' --exclude '.git' "./" <user>@omega7.local:~/Servoskull/
 ```
 
 Then copy your secrets file in (it is git-ignored, so it won't have come from the clone):
 
 ```bash
 # From your Mac:
-scp /path/to/your/.env <user>@omega7.local:~/Servocore/.env
+scp /path/to/your/.env <user>@omega7.local:~/Servoskull/.env
 ```
 
 Run the one-shot installer — it installs system packages, builds the venv, fetches the
@@ -339,7 +339,7 @@ At the end it prints your **audio device indices** — keep that output, you nee
 
 ## 6. Configure `.env`
 
-Edit `~/Servocore/.env` and set the hardware-specific values. The keys come from
+Edit `~/Servoskull/.env` and set the hardware-specific values. The keys come from
 [core/config.py](core/config.py):
 
 ```ini
@@ -445,10 +445,10 @@ sudo systemctl status omega7
 The service ([omega7.service](omega7.service)) restarts on failure and launches on every boot,
 so the finished skull is a headless appliance — power it and it wakes on its own.
 
-Say the wake word and Omega-7 should answer in character, eyes and iris pulsing with its
-speech. `WAKE_WORD_MODEL` in `.env` selects the openWakeWord model — a built-in name like
-`hey_jarvis`, or a path to a custom ONNX model (this build uses
-`models/servitor.onnx`, i.e. "Servitor").
+Say the wake word (`"Servo-skull"` by default) and Omega-7 should answer in character, eyes and iris pulsing with its
+speech. Per-personality `WAKE_WORD_MODEL_<NAME>` (e.g. `WAKE_WORD_MODEL_OMEGA-7`) in `.env`
+can override each personality's default from `personalities/<key>/config.json` (Omega-7 uses
+`models/Servo_Skull.onnx`, Jax uses `models/Hey_Buddy.onnx`, or a built-in name like `hey_jarvis`).
 
 ---
 

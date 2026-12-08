@@ -27,10 +27,9 @@ load_dotenv(override=False)
 # defaults tuned to this physical build stay baked in as env/defaults below.
 #
 # Resolution order for any user-facing setting (see `_cfg`):
-#   1. settings.json in USER_DATA_DIR   (written by the setup wizard)
-#   2. environment variable             (per-run override, systemd drop-in)
-#   3. .env file                        (developer convenience, persistent)
-#   4. hardcoded default                (last resort)
+#   1. environment variable / .env      (systemd EnvironmentFile, developer override)
+#   2. settings.json in USER_DATA_DIR   (written by the setup wizard)
+#   3. hardcoded default                (last resort)
 #
 # USER_DATA_DIR defaults to ~/.config/omega7. On an appliance image, set
 # OMEGA7_DATA_DIR to another writable path such as /var/lib/omega7.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ingest PDF rulebooks into the skull's offline Rules/ library.
+"""Ingest PDF rulebooks into the skull's offline rules library.
 
 Converts one or more PDFs into the same per-page Markdown + manifest.json layout
 the skull already reads (see core/search.py). Run this once, on a real computer
@@ -8,14 +8,14 @@ the skull already reads (see core/search.py). Run this once, on a real computer
     pip install pymupdf4llm
 
 Usage:
-    # Ingest every PDF in a folder into Rules/warhammer40k/
-    python Rules/ingest_pdf.py warhammer40k "/path/to/40k Rules"
+    # Ingest every PDF in a folder into games/warhammer40k/rules/ (git-ignored)
+    python games/ingest_pdf.py rules "/path/to/40k Rules" --rules-dir games/warhammer40k
 
     # Ingest specific files
-    python Rules/ingest_pdf.py warhammer40k a.pdf b.pdf
+    python games/ingest_pdf.py rules a.pdf b.pdf --rules-dir games/warhammer40k
 
     # One Markdown file per PDF instead of per page (better for prose books)
-    python Rules/ingest_pdf.py mygame book.pdf --split doc
+    python games/ingest_pdf.py mygame book.pdf --split doc --rules-dir games/rules
 
 Each PDF becomes a subfolder (named from its filename) with one Markdown file per
 page. Body text/tables/columns are extracted with pymupdf4llm (proper Markdown
@@ -26,7 +26,7 @@ otherwise the stats come out as an ambiguous one-value-per-line jumble and the
 skull misreads them.
 
 These are third-party copyrighted rules kept for personal local reference only.
-Rules/ is git-ignored — never commit or redistribute the output.
+The rules directories are git-ignored — never commit or redistribute the output.
 """
 import argparse
 import json
@@ -383,13 +383,15 @@ def ingest_pdf(pdf: pathlib.Path, game_dir: pathlib.Path, split: str) -> list[di
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Ingest PDF rulebooks into Rules/<game>/")
-    ap.add_argument("game", help="Game slug, e.g. warhammer40k")
+    ap = argparse.ArgumentParser(
+        description="Ingest PDF rulebooks into <rules-dir>/<game>/ (default: games/<game>/; for 40k use game='rules' --rules-dir games/warhammer40k)"
+    )
+    ap.add_argument("game", help="Subfolder/game slug (e.g. rules with --rules-dir games/warhammer40k)")
     ap.add_argument("inputs", nargs="+", help="PDF file(s) or folder(s) of PDFs")
     ap.add_argument("--split", choices=("page", "doc"), default="page",
                     help="One Markdown file per page (default) or per PDF")
     ap.add_argument("--rules-dir", default=None,
-                    help="Rules/ root (default: alongside this script)")
+                    help="Rules root directory (default: alongside this script)")
     args = ap.parse_args()
 
     rules_root = (pathlib.Path(args.rules_dir).expanduser() if args.rules_dir

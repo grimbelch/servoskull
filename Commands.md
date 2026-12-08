@@ -5,12 +5,12 @@ This document provides a comprehensive sitemap and reference of all standard voi
 ---
 
 ## ⚡ Wake Words & Activation
-You can activate the Servo Skull by speaking any of the supported wake words:
-- **`"Servitor"`** *(Default wake word)*
-- **`"Hey Jarvis"`**
-- **`"Omega 7"`** / **`"Omega 8"`**
+You can activate the Servo Skull by speaking the active personality's wake word (customizable per personality via `WAKE_WORD_MODEL_<NAME>` in `.env` or `personalities/<key>/config.json`):
+- **`"Servo-skull"`** *(Default for Omega-7 — `models/Servo_Skull.onnx`)*
+- **`"Hey Buddy"`** *(Default for Jax — `models/Hey_Buddy.onnx`)*
+- Built-in openWakeWord models such as **`"Hey Jarvis"`** can also be configured in `.env`.
 
-> 💡 *Note: You can also trigger a wake sequence directly from the Cogitator Web Terminal (`https://<skull-name>.local:8080`) by clicking the **`🎙 VEX VOX`** button.*
+> 💡 *Note: You can also trigger a wake sequence directly from the Cogitator Web Terminal (`https://<skull-name>.local:8080`) by clicking the **`Wake`** button.*
 
 ---
 
@@ -21,9 +21,9 @@ You can activate the Servo Skull by speaking any of the supported wake words:
 | **Volume Level** | *"Set volume to 50%"* / *"Set volume to 80"* | Sets hardware output volume to an absolute percentage across PipeWire/PulseAudio/ALSA. |
 | **Relative Volume** | *"Volume up"* / *"Volume down"* / *"Louder"* / *"Quieter"* | Increases or decreases output volume by 15%. |
 | **Quiet Mode** | *"Enable quiet mode"* / *"Disable quiet mode"* | Suppresses non-essential spoken notifications and canned responses. |
-| **Sleep Schedule** | *"Set sleep schedule from 22:00 to 07:00"* | Sets automatic quiet/dormancy hours. |
+| **Sleep Schedule** | *"Set sleep schedule from 10 pm to 7 am"* | Sets automatic quiet/dormancy hours. |
 | **Mic Sensitivity** | *"Increase microphone sensitivity"* / *"Make mic less sensitive"* | Adjusts noise rejection & input threshold. |
-| **Wake Sensitivity** | *"Set wake word threshold to 0.70"* / *"Make wake word more sensitive"* | Tunes openWakeWord detection threshold (0.40 - 0.85). |
+| **Wake Sensitivity** | *"Set wake word threshold to 0.70"* / *"Make wake word more sensitive"* | Tunes openWakeWord detection threshold (0.25 – 0.90; default 0.65). |
 
 ---
 
@@ -62,10 +62,9 @@ game), `POST /api/game/stop`.
 
 | Spoken Command | Function |
 | :--- | :--- |
-| **`"Rebuild your sounds"`** / **`"Rebuild speech phrases"`** | Clears the voice phrase cache (`models/phrase_cache/`) and re-synthesizes all boot, wake, and cogitation phrases using the active ElevenLabs voice (`ELEVENLABS_VOICE_ID`) and model (`ELEVENLABS_MODEL`). |
-| **`"Switch personality to Imperial Servo Skull"`** | Activates the default Adeptus Mechanicus Tech-Priest persona. |
-| **`"Switch personality to Golden Retriever"`** | Switches to an upbeat, enthusiastic companion persona. |
-| **`"Switch personality to Custom Archetype"`** | Switches to user-defined archetype in `owner.json`. |
+| **`"Rebuild your voice cache"`** / **`"Rebuild speech phrases"`** | Clears the voice phrase cache (`models/phrase_cache/`) and re-synthesizes all boot, wake, and cogitation phrases using the active ElevenLabs voice (`ELEVENLABS_VOICE_ID_<NAME>`) and model (`ELEVENLABS_MODEL`). |
+| **`"Switch personality to Omega-7"`** | Activates the default Adeptus Mechanicus Servo-Skull persona (`"Servo-skull"`). |
+| **`"Switch personality to Jax"`** *(aliases: `dog`, `puppy`)* | Switches to the upbeat Golden Retriever companion persona (`"Hey Buddy"`). |
 
 ---
 
@@ -81,9 +80,9 @@ The Servo Skull includes built-in rules reference engines and random dice genera
 - **Lore & Mechanicus:** *"Recite the Litany of Ignition"* / *"Who is Belisarius Cawl?"*
 
 ### Dice Generators & Auspex Scan
-- **Dice Rolls:** *"Roll 3d6"* / *"Roll 2d20+5"* / *"Roll 5 D6"*
+- **Dice Rolls:** *"Roll 3d6"* / *"Roll 3d6 needing 4"* / *"Roll 5 D6"*
 - **Tabletop Combat Rolls:** *"Roll 5 40k armor saves with 3+ threshold and AP -2"*
-- **Necromunda Dice:** *"Roll a Necromunda ammo die"* / *"Roll a injury die"*
+- **Necromunda Dice:** *"Roll an ammo die"* / *"Roll an injury die"* / *"Roll a scatter die"*
 - **Auspex Tactical Scan:** *"Run an Auspex scan"* *(Triggers sensor sweep SFX and visual telemetry)*
 
 ---
@@ -94,7 +93,7 @@ The Servo Skull includes built-in rules reference engines and random dice genera
 | :--- | :--- |
 | **`"Play [Song / Artist / Album] on Spotify"`** | Searches and streams music via Spotify Connect (Raspotify). |
 | **`"Pause music"`** / **`"Resume music"`** | Controls active playback. |
-| **`"Next track"`** / **`"Previous track"`** | Skips songs in playback queue. |
+| **`"Next track"`** / **`"Skip"`** | Skips to the next song in the playback queue. |
 | **`"What song is playing?"`** | Reports active track, artist, and album details. |
 | **`"Set Spotify volume to 75%"`** | Adjusts Spotify Connect daemon volume level. |
 | **`"Play Mechanicus ambient hymns"`** | Streams grimdark background ambient soundscapes. |
@@ -106,10 +105,10 @@ The Servo Skull includes built-in rules reference engines and random dice genera
 | Spoken Command | Action |
 | :--- | :--- |
 | **`"What do you see?"`** / **`"Describe surroundings"`** | Captures a high-resolution camera frame and uses Claude Vision to describe the scene. |
-| **`"Register face as [Name]"`** | Captures face embedding and saves identity to local face registry (`camera.py`). |
+| **`"Register face as [Name]"`** | Captures multi-pose face frames and saves identity to the local face registry (`face_rec.py`). |
 | **`"Who do you see?"`** | Runs real-time face detection against registered identities. |
 | **`"Register voice as [Name]"`** | Samples current speaker audio and registers speaker voice profile (`speaker_id.py`). |
-| **`"Purge identity [Name]"`** | Deletes registered face/voice profiles from storage. |
+| **`"Purge identity [Name]"`** | Deletes registered face/voice profiles and memories after confirming the 4-digit code shown on the physical eye display. |
 
 ---
 
@@ -117,8 +116,8 @@ The Servo Skull includes built-in rules reference engines and random dice genera
 
 | Command / Option | Action |
 | :--- | :--- |
-| **`"Play cogitator animation [aquila / noosphere / matrix / eye]"`** | Plays specific screensaver animation on the round face display for 60 seconds. |
-| **`"Rotate display 180 degrees"`** | Rotates panel orientation (`0`, `90`, `180`, `270`). |
+| **`"Play the glitch screensaver"`** / **`"Play the radar screensaver"`** *(48 built-in modules: `canticle_rain`, `golden_throne_ekg`, `titan_duel`, `gothic_broadside`, `galactic_orrery`, `votive_candle`, etc.)* | Plays the selected screensaver animation on the round face display. |
+| **`"Rotate display 180 degrees"`** *(relative) / `"Rotate display to 180 degrees"` (absolute, any angle `0°–359°`)* | Adjusts panel orientation (`DISPLAY_ROTATION` / `DISPLAY_FINE_ROTATION`). |
 | **`"Show display alignment grid"`** | Displays alignment crosshairs for physical bezel adjustment. |
 | **`"Display artwork of [subject]"`** | Generates or fetches visual art to show on the round panel. |
 
@@ -129,7 +128,7 @@ The Servo Skull includes built-in rules reference engines and random dice genera
 | Spoken Command | Function |
 | :--- | :--- |
 | **`"What is the weather today?"`** | Fetches live weather forecast using Open-Meteo API. |
-| **`"Set weather location to Seattle, WA"`** | Updates city / latitude / longitude in config. |
+| **`"What's the weather in Seattle, WA?"`** | Fetches Open-Meteo weather for a named city (otherwise uses the unit's IP location). |
 | **`"Search the web for [topic]"`** | Searches web using DuckDuckGo search engine. |
 | **`"What's in the news today?"`** | Summarizes current global / tech headlines. |
 | **`"Give me the daily briefing"`** | Provides weather, news, reminders, and daily Mechanicus litany. |
@@ -144,7 +143,7 @@ The Servo Skull includes built-in rules reference engines and random dice genera
 | **`"Remind me to [task] in [X] minutes"`** | Schedules a background timer with audio notification. |
 | **`"List reminders"`** | Reads out active pending reminders. |
 | **`"Cancel reminder [ID]"`** | Removes a scheduled reminder. |
-| **`"Remember that [fact]"`** | Stores long-term memory fact in `memory.json`. |
+| **`"Remember that [fact]"`** | Stores long-term memory fact in SQLite (`~/.config/omega7/state.db`). |
 | **`"What do you remember?"`** | Lists stored facts and owner profile information. |
 | **`"Forget [fact]"`** | Removes entry from long-term memory. |
 
@@ -174,17 +173,17 @@ The Servo Skull includes built-in rules reference engines and random dice genera
 
 ## 🌐 Useful SSH Terminal Commands
 
-For administrators managing the skull via SSH (`ssh pat@omega8.local`):
+For administrators managing the skull via SSH (`ssh <user>@omega7.local`):
 
 ```bash
 # Check service status
-sudo systemctl status omega8
+sudo systemctl status omega7
 
 # View live system logs
-journalctl -u omega8 -f
+journalctl -u omega7 -f
 
 # Restart service cleanly
-sudo systemctl restart omega8
+sudo systemctl restart omega7
 
 # Force rebuild voice phrase cache
 python3 -c "import shutil, os; shutil.rmtree(os.path.expanduser('~/Servoskull/models/phrase_cache'))"

@@ -7,12 +7,13 @@ set -e
 
 echo "=== Omega-7 Pi 5 Setup ==="
 
-# Load credentials from .env if present
+# Load credentials from .env if present (filter to valid POSIX shell identifiers
+# so hyphenated per-personality keys like WAKE_WORD_MODEL_OMEGA-7 don't trip bash).
 ENV_FILE="$HOME/Servoskull/.env"
 if [ -f "$ENV_FILE" ]; then
     set -a
     # shellcheck disable=SC1090
-    source "$ENV_FILE"
+    source <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" || true)
     set +a
     echo "    Loaded credentials from .env"
 else

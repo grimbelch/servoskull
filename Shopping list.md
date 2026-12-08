@@ -111,7 +111,7 @@ Warhammer 40k AI Talking Servo Skull Build based on Raspberry Pi 5.
 - [x] **OpenAI API Key** — [platform.openai.com](https://platform.openai.com)
   - Used for Whisper speech-to-text transcription.
 - [x] **ElevenLabs Account** (OPTIONAL) — [elevenlabs.io](https://elevenlabs.io)
-  - Optional cloud TTS voice (project defaults to Piper local TTS for free offline voice).
+  - Cloud TTS voice (`TTS_BACKEND=elevenlabs` default, with automatic offline Piper ONNX fallback if unset or offline).
 - [x] **Spotify Premium Account** (OPTIONAL) — [spotify.com](https://spotify.com)
   - Required for Spotify voice control feature (requires free app registered at [developer.spotify.com](https://developer.spotify.com)).
 
@@ -122,7 +122,7 @@ Warhammer 40k AI Talking Servo Skull Build based on Raspberry Pi 5.
 - [x] Red binocular eye lenses
 - [x] Mechanical tentacle arm
 - [x] Self-flickering candle LEDs (installed)
-- [x] OpenWakeWord custom model (`models/servitor.onnx`)
+- [x] OpenWakeWord custom model (`models/Servo_Skull.onnx`)
 
 ---
 

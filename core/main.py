@@ -1402,9 +1402,10 @@ def _play_setup_announcement() -> None:
         eyes.on()
         display.on()
         from core import wifi_provisioner
+        ap_ip = wifi_provisioner.get_status().get("ip") or "10.42.0.1"
         display.show_setup_screen(wifi_provisioner.SETUP_SSID,
                                   wifi_provisioner.hotspot_password() or "(starting)",
-                                  "192.168.4.1:8080")
+                                  f"https://{ap_ip}:8080")
 
         cached_setup_wav = pathlib.Path("models/phrase_cache/setup_announcement.wav")
         if cached_setup_wav.exists():
