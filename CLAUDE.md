@@ -16,7 +16,8 @@ word → Whisper → Claude with tools → ElevenLabs/Piper speech, plus a round
   polygon geometry so `dice3d.py` can tumble them on the sides of a real cube
   and land it on the rolled face; `web.py` the web remote; `config.py` all
   settings.
-- The web remote is one page: `web.py`'s `HTML_CLIENT` string (markup and all CSS)
+- The web remote is one page: `core/static/index.html` (served by `web.py` and
+  also lazily exposed as `web.HTML_CLIENT`, containing markup and all CSS)
   plus `core/app.js`. Omega-7's own views — the terminal, the memory bank, the
   setup wizard — are styled by the `.o7`/`.o7-modal` design system in that style
   block and use `o7-*` classes. The WFRP campaign view is inline-styled instead

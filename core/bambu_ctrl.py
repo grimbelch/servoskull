@@ -55,12 +55,20 @@ class BambuMonitor:
     def stop(self):
         self.running = False
         self.stop_event.set()
-        if self.client:
+        self.cancel_repeater()
+        client = self.client
+        self.client = None
+        self.connected = False
+        if client is not None:
             try:
-                self.client.loop_stop()
-                self.client.disconnect()
+                client.loop_stop()
+                client.disconnect()
             except Exception:
                 pass
+        t = self.thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+        self.thread = None
         print("[bambu] Background monitor stopped.")
 
     def _run_loop(self):
@@ -275,10 +283,8 @@ class BambuMonitor:
                     print(f"[bambu] Repeating notification callback error: {e}")
             if i == 2:
                 break
-            for _ in range(300):
-                if cancel_event.is_set():
-                    break
-                time.sleep(1.0)
+            if cancel_event.wait(300.0):
+                break
         if self.repeater_cancel is cancel_event:
             self.repeater_thread = None
             self.repeater_cancel = None
@@ -297,11 +303,40 @@ class BambuMonitor:
         self.start_repeating_notification("error", msg)
 
 
+_monitor_lock = threading.Lock()
+
+
 def init(on_status_change_cb=None) -> BambuMonitor:
     global _monitor_instance
-    if _monitor_instance is None:
-        _monitor_instance = BambuMonitor(on_status_change_cb)
-    return _monitor_instance
+    with _monitor_lock:
+        if _monitor_instance is None:
+            _monitor_instance = BambuMonitor(on_status_change_cb)
+        elif on_status_change_cb is not None and _monitor_instance.on_status_change_cb is None:
+            _monitor_instance.on_status_change_cb = on_status_change_cb
+        return _monitor_instance
+
+
+def reconfigure(ip: str, serial: str, access_code: str, *, on_status_change_cb=None) -> BambuMonitor:
+    """Stop any running monitor and launch a fresh one with new credentials while
+    preserving the registered status-change callback (so print-finish & error alerts
+    keep firing after voice re-pairing)."""
+    global _monitor_instance, _current_status
+    with _monitor_lock:
+        old = get_monitor()
+        cb = on_status_change_cb if on_status_change_cb is not None else (
+            getattr(old, "on_status_change_cb", None) if old is not None else None
+        )
+        if old is not None:
+            old.stop()
+        with _status_lock:
+            _current_status = None
+        config.BAMBU_PRINTER_IP = ip
+        config.BAMBU_PRINTER_SERIAL = serial
+        config.BAMBU_PRINTER_ACCESS_CODE = access_code
+        new_monitor = BambuMonitor(on_status_change_cb=cb) if cb is not None else BambuMonitor()
+        _monitor_instance = new_monitor
+        new_monitor.start()
+        return new_monitor
 
 
 def get_monitor() -> BambuMonitor | None:

@@ -1,4 +1,6 @@
 from __future__ import annotations
+from collections import OrderedDict
+from dataclasses import dataclass
 import json
 import pathlib
 import random
@@ -15,7 +17,6 @@ from core import reminders as _reminders
 from core import mood as _mood
 from core import verbosity as _verbosity
 from core import quiet as _quiet
-from core import candles as _candles
 from core import llm as _llm
 from core import display as _display
 from games import wfrp
@@ -417,6 +418,101 @@ _HOME_ASSISTANT_TOOLS = frozenset({"home_assistant_states", "home_assistant_cont
 _HOUSEHOLD_HA_DOMAINS = frozenset({"light", "switch", "media_player"})
 
 
+@dataclass(frozen=True)
+class ToolSpec:
+    """Declarative metadata for tool filtering and availability gating."""
+    name: str
+    group: str = "core"
+    feature: str | None = None  # optional integration/hardware gate key
+
+
+_GAME_RULES_GROUP_MAP = {
+    "whfrp_rules": "wfrp",
+    "warhammer40k_rules": "w40k",
+    "necromunda_rules": "necromunda",
+    "netepic_rules": "netepic",
+    "netea_rules": "netea",
+}
+
+_FEATURE_TOOL_MAP: dict[str, str] = {
+    "get_bambu_status": "bambu",
+    "cancel_printer_alerts": "bambu",
+    "set_spotify_volume": "spotify",
+    "adjust_spotify_volume": "spotify",
+    "get_spotify_current_track": "spotify",
+    "capture_and_describe_surroundings": "camera",
+    "register_face": "camera",
+    "set_display_rotation": "display",
+    "rotate_display": "display",
+    "show_display_alignment": "display",
+    "display_art": "display",
+    "play_idle_animation": "display",
+    "get_distance": "proximity",
+    "set_candles": "candles",
+}
+
+
+def _feature_available(feature: str | None) -> bool:
+    """Return False when an optional hardware/integration feature is unconfigured or disabled."""
+    if not feature:
+        return True
+    if feature == "bambu":
+        return bool(
+            getattr(config, "BAMBU_PRINTER_IP", "")
+            and getattr(config, "BAMBU_PRINTER_SERIAL", "")
+            and getattr(config, "BAMBU_PRINTER_ACCESS_CODE", "")
+        )
+    if feature == "spotify":
+        return bool(
+            getattr(config, "SPOTIFY_CLIENT_ID", "")
+            and getattr(config, "SPOTIFY_CLIENT_SECRET", "")
+        )
+    if feature == "camera":
+        return bool(getattr(config, "CAMERA_ENABLED", True))
+    if feature == "display":
+        return bool(getattr(config, "DISPLAY_ENABLED", True))
+    if feature == "proximity":
+        return bool(getattr(config, "PROXIMITY_ENABLED", True))
+    if feature == "candles":
+        return bool(getattr(config, "CANDLE_ENABLED", True))
+    return True
+
+
+def _forbidden_tool_sets() -> tuple[set[str], set[str]]:
+    """Return `(forbidden_tools, forbidden_groups)` for the active personality."""
+    forbidden_tools = set(config.PERSONALITY.get("forbidden_tools", []))
+    forbidden_groups = set(config.PERSONALITY.get("forbidden_tool_groups", []))
+    # Backwards compatibility: forbidding a game's core rules tool forbids its whole group
+    # so newly added WFRP/Necromunda tools can never leak into non-gaming personas (e.g. Jax).
+    for rule_tool, grp in _GAME_RULES_GROUP_MAP.items():
+        if rule_tool in forbidden_tools:
+            forbidden_groups.add(grp)
+    return forbidden_tools, forbidden_groups
+
+
+def _game_tool_sets() -> tuple[set[str], set[str], set[str], set[str], set[str]]:
+    try:
+        from games import wfrp as _wfrp
+        whfrp_tools = set(_wfrp.tools.HANDLERS)
+    except Exception:
+        whfrp_tools = set()
+    whfrp_tools |= {
+        name for name in (t.get("name") for t in _TOOLS) if name and name.startswith("whfrp_")
+    }
+    w40k_tools = {"warhammer40k_rules", "roll_dice"}
+    necro_tools = {"necromunda_rules", "necromunda_weapon", "necromunda_attack",
+                   "necromunda_rule", "necromunda_skills", "necromunda_table",
+                   "necromunda_actions", "necromunda_territory",
+                   "necromunda_subtype", "necromunda_setup",
+                   "necromunda_wound", "necromunda_fighter",
+                   "necromunda_gang_variant", "necromunda_gang_rule",
+                   "necromunda_roster", "necromunda_equipment_cost",
+                   "roll_necromunda_dice"}
+    netepic_tools = {"netepic_rules", "roll_epic_dice"}
+    netea_tools = {"netea_rules", "roll_epic_dice"}
+    return whfrp_tools, w40k_tools, necro_tools, netepic_tools, netea_tools
+
+
 def _tool_allowed_for_role(name: str, role: str, *, from_web: bool = False) -> bool:
     """Return True if `role` is permitted to see/invoke tool `name`."""
     if from_web or role == "owner":
@@ -428,41 +524,64 @@ def _tool_allowed_for_role(name: str, role: str, *, from_web: bool = False) -> b
     return True
 
 
+def _tool_spec_for(
+    name: str,
+    *,
+    whfrp_tools: set[str],
+    w40k_tools: set[str],
+    necro_tools: set[str],
+    netepic_tools: set[str],
+    netea_tools: set[str],
+) -> ToolSpec:
+    if name in whfrp_tools:
+        group = "wfrp"
+    elif name in w40k_tools:
+        group = "w40k"
+    elif name in necro_tools:
+        group = "necromunda"
+    elif name in netepic_tools and name in netea_tools:
+        group = "epic_shared"
+    elif name in netepic_tools:
+        group = "netepic"
+    elif name in netea_tools:
+        group = "netea"
+    elif name in _HOME_ASSISTANT_TOOLS:
+        group = "home_assistant"
+    else:
+        group = "core"
+    return ToolSpec(name=name, group=group, feature=_FEATURE_TOOL_MAP.get(name))
+
+
+def _tool_forbidden_for_personality(name: str) -> bool:
+    forbidden_tools, forbidden_groups = _forbidden_tool_sets()
+    if name in forbidden_tools:
+        return True
+    if not forbidden_groups:
+        return False
+    whfrp_tools, w40k_tools, necro_tools, netepic_tools, netea_tools = _game_tool_sets()
+    spec = _tool_spec_for(
+        name,
+        whfrp_tools=whfrp_tools,
+        w40k_tools=w40k_tools,
+        necro_tools=necro_tools,
+        netepic_tools=netepic_tools,
+        netea_tools=netea_tools,
+    )
+    if spec.group in forbidden_groups:
+        return True
+    if spec.group == "epic_shared" and {"netepic", "netea"}.issubset(forbidden_groups):
+        return True
+    return False
+
+
 def get_active_tools_for_game(game_name: str, *, role: str = "owner", from_web: bool = False) -> list[dict]:
-    """Filter the complete _TOOLS list so that personality restrictions,
-    role-based trust boundaries, AND game-specific tools are enforced together."""
-    forbidden_tools = set(config.PERSONALITY.get("forbidden_tools", []))
+    """Filter the complete _TOOLS list via declarative ToolSpec metadata so that
+    personality restrictions, role-based trust boundaries, unconfigured hardware
+    gates, AND game-specific tool groups are enforced uniformly."""
+    forbidden_tools, forbidden_groups = _forbidden_tool_sets()
 
     g_lower = (game_name or "").lower()
-
-    # Derived from the WFRP tool module rather than hardcoded, so tools added
-    # there are gated automatically instead of leaking into every other game.
-    try:
-        from games import wfrp as _wfrp
-
-        whfrp_tools = set(_wfrp.tools.HANDLERS)
-    except Exception:
-        whfrp_tools = set()
-    whfrp_tools |= {
-        name for name in (t.get("name") for t in _TOOLS) if name and name.startswith("whfrp_")
-    }
-    # roll_dice runs the 40k hit/wound/save/FNP sequence, which is not how
-    # Necromunda resolves an attack. Offering it everywhere is how a
-    # Necromunda attack came to be rolled with 40k arithmetic.
-    w40k_tools = {"warhammer40k_rules", "roll_dice"}
-    necro_tools = {"necromunda_rules", "necromunda_weapon", "necromunda_attack",
-                   "necromunda_rule", "necromunda_skills", "necromunda_table",
-                   "necromunda_actions", "necromunda_territory",
-                   "necromunda_subtype", "necromunda_setup",
-                   "necromunda_wound", "necromunda_fighter",
-                   "necromunda_gang_variant", "necromunda_gang_rule",
-                   "necromunda_roster", "necromunda_equipment_cost",
-                   "roll_necromunda_dice"}
-    # roll_epic_dice resolves Epic's firefights and close assaults, which has
-    # nothing to do with any other game on the shelf. Like roll_dice it is
-    # gated, so whichever game is active, the dice offered are that game's.
-    netepic_tools = {"netepic_rules", "roll_epic_dice"}
-    netea_tools = {"netea_rules", "roll_epic_dice"}
+    whfrp_tools, w40k_tools, necro_tools, netepic_tools, netea_tools = _game_tool_sets()
 
     all_game_specific = whfrp_tools | w40k_tools | necro_tools | netepic_tools | netea_tools
 
@@ -482,9 +601,23 @@ def get_active_tools_for_game(game_name: str, *, role: str = "owner", from_web: 
     filtered = []
     for t in _TOOLS:
         t_name = t.get("name")
-        if t_name in forbidden_tools:
+        if not t_name or t_name in forbidden_tools:
+            continue
+        spec = _tool_spec_for(
+            t_name,
+            whfrp_tools=whfrp_tools,
+            w40k_tools=w40k_tools,
+            necro_tools=necro_tools,
+            netepic_tools=netepic_tools,
+            netea_tools=netea_tools,
+        )
+        if spec.group in forbidden_groups:
+            continue
+        if spec.group == "epic_shared" and {"netepic", "netea"}.issubset(forbidden_groups):
             continue
         if not _tool_allowed_for_role(t_name, role, from_web=from_web):
+            continue
+        if not _feature_available(spec.feature):
             continue
         if t_name in all_game_specific:
             if t_name in allowed_game_tools:
@@ -915,228 +1048,6 @@ def _tool_news_search(i):
         display.stop_news_fetch()
 
 
-
-
-
-
-
-
-
-def _tool_whfrp_rules(i):
-    query = i.get("query", "")
-    print(f"[skull] Looking up WFRP 4E rules: {query}")
-    from core import display
-    display.start_rules_lookup()
-    try:
-        return _search.whfrp_rules(query)
-    finally:
-        display.stop_rules_lookup()
-
-
-def _tool_roll_whfrp_dice(i):
-    import random
-    die_type = i.get("die_type", "d100")
-    count = max(1, int(i.get("count", 1)))
-    characteristic = i.get("characteristic")
-    modifier = int(i.get("modifier", 0))
-    label = i.get("label", "")
-
-    if die_type == "d100":
-        rolls = [random.randint(1, 100) for _ in range(count)]
-        lines = []
-        for roll in rolls:
-            prefix = f"{label}: " if label else ""
-            if characteristic is not None:
-                effective = max(1, min(100, int(characteristic) + modifier))
-                sl_raw = (effective // 10) - (roll // 10)
-                if roll <= effective:
-                    outcome = f"SUCCESS (SL +{sl_raw})"
-                else:
-                    outcome = f"FAILURE (SL {sl_raw})"
-                mod_str = f" (modified {effective})" if modifier != 0 else ""
-                lines.append(f"{prefix}Rolled {roll} vs {characteristic}{mod_str} \u2192 {outcome}")
-            else:
-                lines.append(f"{prefix}Rolled {roll}")
-        return "\n".join(lines)
-    elif die_type == "d10":
-        rolls = [random.randint(1, 10) for _ in range(count)]
-        return f"d10 \u00d7 {count}: {rolls} (total {sum(rolls)})"
-    elif die_type == "d6":
-        rolls = [random.randint(1, 6) for _ in range(count)]
-        return f"d6 \u00d7 {count}: {rolls} (total {sum(rolls)})"
-    elif die_type == "d4":
-        rolls = [random.randint(1, 4) for _ in range(count)]
-        return f"d4 \u00d7 {count}: {rolls} (total {sum(rolls)})"
-    return f"Unknown die type: {die_type}"
-
-
-def _tool_start_campaign(i):
-    from games.wfrp import campaign as _campaign
-    name = i.get("campaign_name", "").strip()
-    if not name:
-        return "Error: campaign_name is required."
-    existing = _campaign.load_campaign(name)
-    if existing:
-        summary = _campaign.campaign_summary(existing)
-        return f"Resumed existing campaign.\n{summary}"
-    char_name = i.get("character_name", "")
-    char_race = i.get("character_race", "")
-    char_career = i.get("character_career", "")
-    characters = []
-    if char_name:
-        characters.append({
-            "name": char_name,
-            "race": char_race,
-            "career": char_career,
-            "characteristics": {},
-            "wounds": {"max": 0, "current": 0},
-            "fate": {"total": 0, "current": 0},
-            "fortune": {"total": 0, "current": 0},
-            "skills": [],
-            "talents": [],
-            "xp": 0,
-        })
-    data = _campaign.new_campaign(
-        name=name,
-        adventure=i.get("adventure", name),
-        characters=characters,
-    )
-    summary = _campaign.campaign_summary(data)
-    return f"New campaign created.\n{summary}"
-
-
-def _tool_list_campaigns(i):
-    from games.wfrp import campaign as _campaign
-    campaigns = _campaign.list_campaigns()
-    if not campaigns:
-        return "No campaigns saved. Use start_campaign to begin a new one."
-    lines = []
-    for c in campaigns:
-        chars = ", ".join(c["characters"]) if c["characters"] else "no characters recorded"
-        adv = f" | {c['adventure']}" if c.get("adventure") else ""
-        modified = c["last_modified"][:10] if c.get("last_modified") else ""
-        lines.append(f"  {c['name']}{adv} | Characters: {chars} | Last played: {modified}")
-    return "Saved campaigns:\n" + "\n".join(lines)
-
-
-def _tool_get_campaign_state(i):
-    from games.wfrp import campaign as _campaign
-    active = _campaign.get_active_campaign()
-    if not active:
-        return "No active campaign. Use start_campaign to begin or resume one."
-    return _campaign.campaign_summary(active)
-
-
-def _tool_save_campaign_state(i):
-    from games.wfrp import campaign as _campaign
-    active = _campaign.get_active_campaign()
-    if not active:
-        return "No active campaign. Use start_campaign first."
-    note = i.get("note", "").strip()
-    field = i.get("field", "").strip()
-    value = i.get("value", "").strip()
-    if note:
-        _campaign.add_session_note(note)
-    if field and value:
-        _campaign.update_field(field, value)
-    if not note and not field:
-        _campaign.save_campaign()
-    return f"Campaign '{active['name']}' saved."
-
-
-def _tool_roll_character_stats(i):
-    from games.wfrp import campaign as _campaign
-    race_input = i.get("race", "human").strip()
-    race_key = _campaign.resolve_race(race_input)
-    if not race_key:
-        valid = ", ".join(sorted({v["display"] for v in _campaign.RACIAL_DATA.values()}))
-        return f"Unknown race '{race_input}'. Valid races: {valid}"
-    char_block = _campaign.roll_characteristics(race_key)
-    summary = _campaign.format_characteristics_for_speech(char_block)
-    # Store the pending block in process memory so save_character can reference it
-    _PENDING_CHAR_BLOCKS[race_key] = char_block
-    return summary
-
-
-def _tool_save_character(i):
-    from games.wfrp import campaign as _campaign
-    active = _campaign.get_active_campaign()
-    if not active:
-        return "No active campaign. Use start_campaign first, then save_character."
-    name = i.get("name", "").strip()
-    if not name:
-        return "Error: character name is required."
-    race_input = i.get("race", "").strip()
-    race_key = _campaign.resolve_race(race_input) if race_input else None
-    racial = _campaign.RACIAL_DATA.get(race_key, {}) if race_key else {}
-    char = {
-        "name": name,
-        "race": i.get("race", ""),
-        "career": i.get("career", ""),
-        "career_level": i.get("career_level", ""),
-        "characteristics": i.get("characteristics", {}),
-        "wounds": {
-            "max": i.get("wounds_max", 0),
-            "current": i.get("wounds_max", 0),
-        },
-        "fate": {
-            "total": i.get("fate", racial.get("fate", 0)),
-            "current": i.get("fate", racial.get("fate", 0)),
-        },
-        "fortune": {
-            "total": i.get("fortune", racial.get("fortune", 0)),
-            "current": i.get("fortune", racial.get("fortune", 0)),
-        },
-        "resilience": i.get("resilience", racial.get("resilience", 0)),
-        "resolve": i.get("resolve", racial.get("resolve", 0)),
-        "move": i.get("move", racial.get("move", 4)),
-        "skills": i.get("skills", []),
-        "talents": i.get("talents", []),
-        "trappings": i.get("trappings", []),
-        "age": i.get("age", None),
-        "height": i.get("height", ""),
-        "eye_color": i.get("eye_color", ""),
-        "hair_color": i.get("hair_color", ""),
-        "money": i.get("money", {"gc": 0, "ss": 0, "bp": 0}),
-        "ambitions": i.get("ambitions", {"short": "", "long": "", "party": ""}),
-        "ten_questions": i.get("ten_questions", {
-            "origin": "", "family": "", "childhood": "", "why_leave": "", "friends": "",
-            "desire": "", "memories": "", "religion": "", "loyalty": "", "secret": ""
-        }),
-        "xp": i.get("xp", 0),
-        "xp_spent": i.get("xp_spent", 0),
-        "doomed": i.get("doomed", ""),
-        "star_sign": i.get("star_sign", ""),
-        "motivation": i.get("motivation", ""),
-    }
-    _campaign.upsert_character(char)
-    return (f"Character '{name}' saved to campaign '{active['name']}'. "
-            f"Race: {char['race']}, Career: {char['career']}, "
-            f"Wounds: {char['wounds']['max']}, Fate: {char['fate']['total']}.")
-
-
-def _tool_roll_random_talent(i):
-    from games.wfrp import campaign as _campaign
-    count = int(i.get("count", 1))
-    return _campaign.roll_random_talent(count)
-
-
-def _tool_get_species_info(i):
-    from games.wfrp import campaign as _campaign
-    race_input = i.get("race", "human").strip()
-    race_key = _campaign.resolve_race(race_input)
-    if not race_key:
-        return f"Unknown race '{race_input}'."
-    return _campaign.get_species_info(race_key)
-
-
-# Temporary in-process store for rolled characteristic blocks between tool calls
-_PENDING_CHAR_BLOCKS: dict = {}
-
-
-
-
-
 def _tool_get_weather(i):
     import urllib.parse
     import urllib.request
@@ -1312,9 +1223,9 @@ def _tool_get_bambu_status(i):
     )
 
 def _apply_bambu_printer_config(ip: str, serial: str, access_code: str) -> str:
-    """Persist validated Bambu printer credentials and restart the monitor."""
-    import time
-    from core import config, bambu_ctrl
+    """Persist validated Bambu printer credentials and restart the monitor cleanly
+    while preserving the print-completion/error notification callback."""
+    from core import bambu_ctrl
 
     # Save to disk .env file
     try:
@@ -1329,21 +1240,12 @@ def _apply_bambu_printer_config(ip: str, serial: str, access_code: str) -> str:
     except Exception as e:
         print(f"[brain] Warning: could not write printer config to .env: {e}")
 
-    # Update in-memory config
-    config.BAMBU_PRINTER_IP = ip
-    config.BAMBU_PRINTER_SERIAL = serial
-    config.BAMBU_PRINTER_ACCESS_CODE = access_code
+    new_monitor = bambu_ctrl.reconfigure(ip, serial, access_code)
 
-    # Connect / restart monitor
-    monitor = bambu_ctrl.get_monitor()
-    if monitor:
-        monitor.stop()
-
-    new_monitor = bambu_ctrl.BambuMonitor()
-    bambu_ctrl._monitor_instance = new_monitor
-    new_monitor.start()
-
-    time.sleep(2.5)
+    for _ in range(25):
+        if new_monitor.connected:
+            break
+        time.sleep(0.1)
 
     if new_monitor.connected:
         return f"Successfully paired and connected to Bambu 3D printer at {ip} (Serial: {serial}). Print telemetry monitoring is active."
@@ -1467,34 +1369,23 @@ def _tool_show_display_alignment(i):
 
 
 def _tool_set_audio_sensitivity(i):
-    import pathlib
-    from core import config
-
+    """Delegate microphone sensitivity adjustment to config.adjust_mic_sensitivity()
+    so the spoken intent and the LLM tool share the exact same bounds (80..600)."""
     level = str(i.get("sensitivity_level", "") or "").lower().strip()
     raw_rms = i.get("silence_threshold")
-
-    current_rms = config.SILENCE_THRESHOLD
-
-    if level in ("high", "more", "sensitive"):
-        new_rms = max(200, current_rms - 200)
-    elif level in ("low", "less", "quiet", "noise"):
-        new_rms = min(1500, current_rms + 200)
-    elif level == "medium":
-        new_rms = 500
-    elif raw_rms is not None:
-        new_rms = int(raw_rms)
-    else:
-        new_rms = current_rms
-
-    # Save to .env
-    try:
-        config.set_env_vars({"SILENCE_THRESHOLD": f"{new_rms}"})
-    except Exception as e:
-        print(f"[brain] Warning: could not write SILENCE_THRESHOLD to .env: {e}")
-
-    config.SILENCE_THRESHOLD = new_rms
-
-    return f"Microphone audio recording sensitivity updated: SILENCE_THRESHOLD set to {new_rms} RMS."
+    direction = None
+    named_level = None
+    if level in ("more", "more_sensitive", "increase", "higher"):
+        direction = "more"
+    elif level in ("less", "less_sensitive", "decrease", "lower"):
+        direction = "less"
+    elif level:
+        named_level = level
+    return config.adjust_mic_sensitivity(
+        direction=direction,
+        threshold=float(raw_rms) if raw_rms is not None else None,
+        level=named_level,
+    )
 
 
 def _tool_set_wake_word_sensitivity(i):
@@ -1937,11 +1828,13 @@ if _brain_module and hasattr(_brain_module, 'get_handlers'):
 
 
 def _execute_tool(name: str, tool_input: dict, *, role: str = "unknown", from_web: bool = False) -> str:
-    """Run a single tool call after enforcing role-based authorization (fails closed)."""
+    """Run a single tool call after enforcing role-based and personality authorization (fails closed)."""
     if not _tool_allowed_for_role(name, role, from_web=from_web):
         if name in _HOME_ASSISTANT_TOOLS:
             return "Permission denied: Home Assistant controls are restricted to recognized owner and household members."
         return f"Permission denied: '{name}' requires the recognized owner."
+    if _tool_forbidden_for_personality(name):
+        return f"Tool '{name}' is disabled for this personality."
     if role == "household" and not from_web and name == "home_assistant_control":
         entity_id = str((tool_input or {}).get("entity_id") or "").strip().lower()
         action = str((tool_input or {}).get("action") or "").strip().lower()
@@ -1961,8 +1854,30 @@ def _execute_tool(name: str, tool_input: dict, *, role: str = "unknown", from_we
 _ART_PANEL_SIDE = 240
 _ART_MAX_BYTES = 6 * 1024 * 1024
 _ART_FEED_TTL = 600.0           # a search feed is ~480 KB; don't refetch it per ask
+_ART_FEED_MAX_ENTRIES = 32
 _ART_UA = "Omega-7 servo-skull (Raspberry Pi; +https://github.com/grimbelch/servoskull)"
-_art_feed_cache: dict[str, tuple[float, list[dict]]] = {}
+_art_feed_lock = threading.Lock()
+_art_feed_cache: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
+
+
+def _art_cache_get(query: str) -> tuple[float, list[dict]] | None:
+    with _art_feed_lock:
+        entry = _art_feed_cache.get(query)
+        if entry is not None and isinstance(_art_feed_cache, OrderedDict):
+            _art_feed_cache.move_to_end(query)
+        return entry
+
+
+def _art_cache_put(query: str, candidates: list[dict]) -> None:
+    with _art_feed_lock:
+        _art_feed_cache[query] = (time.time(), candidates)
+        if isinstance(_art_feed_cache, OrderedDict):
+            _art_feed_cache.move_to_end(query)
+        while len(_art_feed_cache) > _ART_FEED_MAX_ENTRIES:
+            if isinstance(_art_feed_cache, OrderedDict):
+                _art_feed_cache.popitem(last=False)
+            else:
+                _art_feed_cache.pop(next(iter(_art_feed_cache)))
 
 
 def _art_parse_feed(content: bytes) -> list[dict]:
@@ -2165,7 +2080,7 @@ def _execute_display_art(search_query: str) -> str:
     try:
         import requests
 
-        cached = _art_feed_cache.get(search_query)
+        cached = _art_cache_get(search_query)
         if cached and time.time() - cached[0] < _ART_FEED_TTL:
             candidates = cached[1]
         else:
@@ -2182,7 +2097,7 @@ def _execute_display_art(search_query: str) -> str:
             candidates = _art_parse_feed(r.content)
             if not candidates:
                 return f"No artwork found matching query: {search_query}"
-            _art_feed_cache[search_query] = (time.time(), candidates)
+            _art_cache_put(search_query, candidates)
 
         if not candidates:
             return f"No artwork found matching query: {search_query}"
@@ -2822,9 +2737,6 @@ def _build_idle_scopes() -> list[str]:
     return scopes
 
 
-_IDLE_SCOPES = _build_idle_scopes()
-
-
 def idle_utterance() -> str:
     """Proactively generate an idle ambient utterance.
     
@@ -2843,9 +2755,10 @@ def idle_utterance() -> str:
     
     # 25% chance to do news, 75% to do custom idle chat / prayers / observations
     do_news = _rand.random() < 0.25
+    fast_model = getattr(config, "CLAUDE_FAST_MODEL", None) or None
 
     if do_news:
-        scope = _rand.choice(_IDLE_SCOPES)
+        scope = _rand.choice(_build_idle_scopes())
         print(f"[brain] Idle news scope: {scope!r}  mood bias: {_mood.get()}")
         system = _get_idle_prompt() + _mood.system_addendum()
         user_text = (
@@ -2868,6 +2781,7 @@ def idle_utterance() -> str:
                 tools=_IDLE_TOOLS,
                 execute_tool=execute_tool,
                 max_tokens=400,
+                model=fast_model,
             )
             res = (text or "").strip()
             return _strip_actions(res)
@@ -2894,6 +2808,7 @@ def idle_utterance() -> str:
                 tools=[],
                 execute_tool=lambda n, i: "",
                 max_tokens=400,
+                model=fast_model,
             )
             res = (text or "").strip()
             return _strip_actions(res)

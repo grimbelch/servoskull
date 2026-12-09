@@ -10,6 +10,13 @@
   "eye_animation": "dog",
   "boot_animation": "jax",
   "boot_phrase": "Woof! Jax is online and ready for action! Tail wagging and ready to go!",
+  "forbidden_tool_groups": [
+    "wfrp",
+    "w40k",
+    "necromunda",
+    "netepic",
+    "netea"
+  ],
   "forbidden_tools": [
     "play_ambient_hymn",
     "set_candles",

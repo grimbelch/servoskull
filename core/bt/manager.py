@@ -126,21 +126,22 @@ class BluetoothManager:
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         try:
-            self._loop.run_until_complete(self._boot())
-        except BluezUnavailable as e:
-            self._fatal = str(e)
+            try:
+                self._loop.run_until_complete(self._boot())
+            except BluezUnavailable as e:
+                self._fatal = str(e)
+                self._started.set()
+                return
+            except Exception as e:
+                self._fatal = f"{type(e).__name__}: {e}"
+                self._started.set()
+                return
             self._started.set()
-            return
-        except Exception as e:
-            self._fatal = f"{type(e).__name__}: {e}"
-            self._started.set()
-            return
-        self._started.set()
-        try:
             self._loop.run_forever()
         finally:
             self._drain()
             self._loop.close()
+            self._loop = None
 
     def _drain(self) -> None:
         """Cancel what is still running and let it finish, then close the bus."""
@@ -192,11 +193,15 @@ class BluetoothManager:
         """BlueZ's view, plus where the audio actually is."""
         snap = await self._bus.snapshot()
         wanted = self._desired.speaker
+        sink, default_sink = await asyncio.gather(
+            asyncio.to_thread(audio_route.current_sink_for, wanted),
+            asyncio.to_thread(audio_route.default_sink),
+        )
         snap = Snapshot(
             powered=snap.powered, discovering=snap.discovering,
             devices=snap.devices, adapter_path=snap.adapter_path,
-            sink=audio_route.current_sink_for(wanted),
-            default_sink=audio_route.default_sink(),
+            sink=sink,
+            default_sink=default_sink,
         )
         self._last = snap
         return snap
@@ -288,14 +293,14 @@ class BluetoothManager:
             elif action.kind == "stop_discovery":
                 await self._bus.stop_discovery()
             elif action.kind == "route":
-                if not audio_route.set_default_sink(action.detail):
+                if not await asyncio.to_thread(audio_route.set_default_sink, action.detail):
                     return False, "pactl refused the sink"
-                audio_route.pin_voice_to_internal()
+                await asyncio.to_thread(audio_route.pin_voice_to_internal)
             elif action.kind == "unroute":
-                sink = audio_route.internal_sink()
-                if sink and not audio_route.set_default_sink(sink):
+                sink = await asyncio.to_thread(audio_route.internal_sink)
+                if sink and not await asyncio.to_thread(audio_route.set_default_sink, sink):
                     return False, "pactl refused the internal sink"
-                audio_route.pin_voice_to_internal()
+                await asyncio.to_thread(audio_route.pin_voice_to_internal)
             else:
                 return False, f"unknown action {action.kind}"
             return True, ""
@@ -310,24 +315,44 @@ class BluetoothManager:
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return fut.result(timeout=timeout)
 
+    async def _set_speaker_async(self, mac: str | None) -> Outcome:
+        async with self._gate:
+            self._desired = self._desired.with_speaker(mac)
+            await asyncio.to_thread(save_desired, self._desired)
+            print(f"[bt] Desired speaker: {self._desired.speaker or 'none'}")
+            return await self._reconcile_locked()
+
+    async def _discover_async(self, seconds: float) -> Snapshot:
+        import dataclasses
+        async with self._gate:
+            self._desired = dataclasses.replace(
+                self._desired, discovering_until=time.monotonic() + max(0.0, float(seconds)))
+            await self._reconcile_locked()
+        try:
+            if seconds > 0:
+                await asyncio.sleep(seconds)
+            async with self._gate:
+                return await self._snapshot()
+        finally:
+            async with self._gate:
+                self._desired = dataclasses.replace(self._desired, discovering_until=0.0)
+                try:
+                    await self._reconcile_locked()
+                except Exception:
+                    pass
+
     def set_speaker(self, mac: str | None, timeout: float = 120.0) -> Outcome:
         """Declare which speaker should be connected, and converge on it."""
-        self._desired = self._desired.with_speaker(mac)
-        save_desired(self._desired)
-        print(f"[bt] Desired speaker: {self._desired.speaker or 'none'}")
-        return self._submit(self._reconcile_once(), timeout)
+        return self._submit(self._set_speaker_async(mac), timeout)
 
     def discover(self, seconds: float = 6.0, timeout: float = 30.0) -> Snapshot:
         """Run discovery for `seconds`, then return everything known."""
-        import dataclasses
-        self._desired = dataclasses.replace(
-            self._desired, discovering_until=time.monotonic() + seconds)
-        self._submit(self._reconcile_once(), timeout)
-        time.sleep(seconds)
-        snap = self._submit(self._snapshot(), timeout)
-        self._desired = dataclasses.replace(self._desired, discovering_until=0.0)
-        self._submit(self._reconcile_once(), timeout)
-        return snap
+        # Account for a potentially in-flight connect + settle ahead of the scan window.
+        budget = max(
+            float(timeout),
+            float(seconds) + ACTION_TIMEOUTS["connect"] + float(self._settle) + 15.0,
+        )
+        return self._submit(self._discover_async(seconds), budget)
 
     def snapshot(self, timeout: float = 15.0) -> Snapshot:
         return self._submit(self._snapshot(), timeout)

@@ -373,6 +373,9 @@ BAMBU_PRINTER_ACCESS_CODE = _cfg("BAMBU_PRINTER_ACCESS_CODE", "")
 
 # Claude (Anthropic) powers the brain, idle utterances, memory extraction, and vision.
 CLAUDE_MODEL = _cfg("CLAUDE_MODEL", "claude-sonnet-5-5")
+# Lighter/faster Claude model for background & one-shot tasks (memory extraction,
+# idle chatter, camera vision) where Sonnet reasoning overhead adds latency/cost.
+CLAUDE_FAST_MODEL = _cfg("CLAUDE_FAST_MODEL", "claude-haiku-5-5")
 # Voice-turn thinking mode: "disabled" (default — sends between_tools on claude-sonnet-5-5*,
 # omits thinking on claude-opus-5-5*/fable/mythos, and disabled on all other models for minimum TTFT),
 # or "between_tools", "low", "medium", "high", "adaptive".
@@ -917,10 +920,6 @@ FACE_ENROLL_MIN_IOD = float(_cfg("FACE_ENROLL_MIN_IOD", "32.0"))
 # persona template; the owner's personal details come from owner.json (written by
 # the setup wizard). See core/persona.py.
 from core import persona as _persona  # noqa: E402  (needs USER_DATA_DIR above)
-
-# The skull's own name — owner-settable at setup; defaults to the product name.
-# Woven into the persona, spoken boot/barge-in lines, and the vision/STT prompts.
-SKULL_NAME = _cfg("SKULL_NAME", "Omega-7")
 
 _OWNER_PROFILE = _persona.load_owner(USER_DATA_DIR)
 SYSTEM_PROMPT = _persona.build_system_prompt(_OWNER_PROFILE, SKULL_NAME)

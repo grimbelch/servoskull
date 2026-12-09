@@ -86,13 +86,10 @@ def _load_session() -> dict:
 
 
 def save_session(**fields) -> None:
-    """Merge fields into session.json (atomically)."""
+    """Merge fields into session.json (atomically with fsync)."""
     data = _load_session()
     data.update(fields)
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = SESSION_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    os.replace(tmp, SESSION_FILE)
+    config.atomic_write(SESSION_FILE, json.dumps(data, indent=2))
 
 
 KNOWLEDGE_FILE = DATA_DIR / "knowledge.json"
@@ -107,10 +104,7 @@ def load_knowledge() -> dict:
 
 
 def save_knowledge(data: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = KNOWLEDGE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=1, default=list))
-    os.replace(tmp, KNOWLEDGE_FILE)
+    config.atomic_write(KNOWLEDGE_FILE, json.dumps(data, indent=1, default=list))
 
 
 def session() -> dict:

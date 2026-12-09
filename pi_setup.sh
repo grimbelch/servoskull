@@ -114,8 +114,8 @@ mkdir -p "$MODEL_DIR"
 if [ ! -f "$MODEL_FILE" ]; then
     echo "    Downloading en_GB-alan-medium voice model (~60MB)..."
     BASE_URL="https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium"
-    curl -L -o "$MODEL_FILE" "${BASE_URL}/en_GB-alan-medium.onnx"
-    curl -L -o "$MODEL_JSON" "${BASE_URL}/en_GB-alan-medium.onnx.json"
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$MODEL_FILE" "${BASE_URL}/en_GB-alan-medium.onnx"
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$MODEL_JSON" "${BASE_URL}/en_GB-alan-medium.onnx.json"
     echo "    Download complete."
 else
     echo "    Voice model already present, skipping."
@@ -167,7 +167,13 @@ echo "[6/7] Installing Raspotify (local Spotify playback)..."
 if command -v raspotify &>/dev/null || systemctl list-unit-files raspotify.service &>/dev/null 2>&1; then
     echo "    Raspotify already installed, skipping."
 else
-    curl -sL https://dtcooper.github.io/raspotify/install.sh | sh
+    RASPOTIFY_INSTALLER="$(mktemp)"
+    if curl --proto '=https' --tlsv1.2 -fsSL -o "$RASPOTIFY_INSTALLER" https://dtcooper.github.io/raspotify/install.sh && [ -s "$RASPOTIFY_INSTALLER" ]; then
+        sh "$RASPOTIFY_INSTALLER"
+    else
+        echo "    WARNING: Failed to download Raspotify installer over HTTPS; skipping." >&2
+    fi
+    rm -f "$RASPOTIFY_INSTALLER"
 fi
 
 RASPOTIFY_CONF="/etc/raspotify/conf"
@@ -191,7 +197,9 @@ if [ -f "$RASPOTIFY_CONF" ]; then
     if [ -n "$SPOTIFY_USERNAME" ] && [ -n "$SPOTIFY_PASSWORD" ]; then
         sudo sed -i "s/^#\?USERNAME=.*/USERNAME=\"$SPOTIFY_USERNAME\"/" "$RASPOTIFY_CONF"
         sudo sed -i "s/^#\?PASSWORD=.*/PASSWORD=\"$SPOTIFY_PASSWORD\"/" "$RASPOTIFY_CONF"
-        echo "    Raspotify credentials set from .env"
+        sudo chown root:root "$RASPOTIFY_CONF"
+        sudo chmod 600 "$RASPOTIFY_CONF"
+        echo "    Raspotify credentials set from .env (owned by root:root, mode 0600)"
     else
         echo "    WARNING: SPOTIFY_USERNAME / SPOTIFY_PASSWORD not found in .env"
         echo "             Add them and re-run, or set manually in $RASPOTIFY_CONF"

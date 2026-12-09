@@ -2946,6 +2946,7 @@ def main():
 
     web.set_biometrics_runner_active(True)
     web.register_purge_request_cb(lambda name: request_maintenance("purge", name))
+    web.register_setup_complete_cb(stop_setup_repeater)
     web.start()
     watchdog.start()
     print(f"[skull] {config.SKULL_NAME} online.")

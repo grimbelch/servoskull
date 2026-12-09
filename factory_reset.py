@@ -9,8 +9,9 @@ are untouched.
 Removes files and directories from OMEGA7_DATA_DIR (see core/config.py).
 
 Usage:
-    python factory_reset.py --yes        # perform the reset
-    python factory_reset.py              # dry run: list what would be removed
+    python factory_reset.py --yes                  # wipe USER_DATA_DIR
+    python factory_reset.py --yes --appliance-wipe # also wipe repo .env + phrase_cache
+    python factory_reset.py                        # dry run: list what would be removed
 """
 
 from __future__ import annotations
@@ -43,6 +44,8 @@ _FILE_TARGETS = [
     "ha_bridge_credentials.json",
     "cert.pem",               # per-unit self-signed TLS cert
     "key.pem",                # per-unit TLS private key
+    "latest_frame.jpg",       # cached camera frame if written to disk
+    "skull_debug.wav",        # debug audio recording dump
     # Legacy pre-SQLite JSON files
     "memory.json",
     "longterm_memory.json",
@@ -74,7 +77,12 @@ _DIR_TARGETS = [
 _BAK_SUFFIX = ".bak"
 
 
-def _candidates(data_dir: pathlib.Path | None = None) -> list[pathlib.Path]:
+def _candidates(
+    data_dir: pathlib.Path | None = None,
+    *,
+    include_repo_state: bool = False,
+    repo_root: pathlib.Path | None = None,
+) -> list[pathlib.Path]:
     root = pathlib.Path(data_dir) if data_dir is not None else config.USER_DATA_DIR
     seen: set[pathlib.Path] = set()
     out: list[pathlib.Path] = []
@@ -114,6 +122,14 @@ def _candidates(data_dir: pathlib.Path | None = None) -> list[pathlib.Path]:
         except Exception:
             pass
 
+    if include_repo_state:
+        repo = pathlib.Path(repo_root) if repo_root is not None else pathlib.Path(__file__).resolve().parent
+        _add(repo / ".env")
+        _add(repo / ".env.bak")
+        _add(repo / "models" / "phrase_cache")
+        _add(repo / "latest_frame.jpg")
+        _add(repo / "skull_debug.wav")
+
     return out
 
 
@@ -133,12 +149,25 @@ def _running_services() -> list[str]:
     return active
 
 
-def reset_data_dir(data_dir: pathlib.Path | None = None, *, dry_run: bool = True) -> list[pathlib.Path]:
+def reset_data_dir(
+    data_dir: pathlib.Path | None = None,
+    *,
+    dry_run: bool = True,
+    include_repo_state: bool = False,
+    repo_root: pathlib.Path | None = None,
+) -> list[pathlib.Path]:
     """Inspect or wipe all per-unit state in `data_dir` (defaults to USER_DATA_DIR).
 
+    When `include_repo_state=True` (via `--appliance-wipe`), also includes repo-root
+    `.env`, `models/phrase_cache/`, and local debug artifacts.
     Returns the list of existing paths found (dry_run=True) or removed (dry_run=False).
     """
-    present = [p for p in _candidates(data_dir) if p.exists()]
+    present = [
+        p for p in _candidates(
+            data_dir, include_repo_state=include_repo_state, repo_root=repo_root
+        )
+        if p.exists()
+    ]
     if dry_run:
         return present
 
@@ -147,32 +176,32 @@ def reset_data_dir(data_dir: pathlib.Path | None = None, *, dry_run: bool = True
         try:
             if p.is_dir():
                 shutil.rmtree(p)
-                print(f"[factory_reset] removed directory {p.name}/")
+                print(f"[factory_reset] removed directory {p}")
             else:
                 p.unlink()
-                print(f"[factory_reset] removed {p.name}")
+                print(f"[factory_reset] removed {p}")
             removed.append(p)
         except Exception as e:
-            print(f"[factory_reset] FAILED to remove {p.name}: {e}")
+            print(f"[factory_reset] FAILED to remove {p}: {e}")
     return removed
 
 
 def main() -> int:
     do_it = "--yes" in sys.argv or "-y" in sys.argv
     force = "--force" in sys.argv
-    present = reset_data_dir(dry_run=True)
+    appliance_wipe = "--appliance-wipe" in sys.argv
+    present = reset_data_dir(dry_run=True, include_repo_state=appliance_wipe)
 
     if not present:
         print(f"[factory_reset] Nothing to remove in {config.USER_DATA_DIR}. Already clean.")
         return 0
 
     if not do_it:
-        print(f"[factory_reset] DRY RUN — would remove {len(present)} item(s) from "
-              f"{config.USER_DATA_DIR}:")
+        print(f"[factory_reset] DRY RUN — would remove {len(present)} item(s):")
         for p in present:
             suffix = "/" if p.is_dir() else ""
-            print(f"  - {p.name}{suffix}")
-        print("\nRe-run with --yes to perform the reset.")
+            print(f"  - {p}{suffix}")
+        print("\nRe-run with --yes (or --yes --appliance-wipe) to perform the reset.")
         return 0
 
     running = _running_services()
@@ -186,8 +215,16 @@ def main() -> int:
         )
         return 1
 
-    removed = reset_data_dir(dry_run=False)
+    removed = reset_data_dir(dry_run=False, include_repo_state=appliance_wipe)
     print(f"[factory_reset] Done — {len(removed)} item(s) removed. Unit is unprovisioned.")
+    if appliance_wipe:
+        print(
+            "\n[factory_reset] Appliance-wipe reminder — if transferring hardware to a new owner, "
+            "also scrub root-owned system credentials and logs:\n"
+            "    sudo rm -f /etc/raspotify/conf\n"
+            "    sudo nmcli -t -f NAME connection show | grep -E '^omega7-' | xargs -r -I{} sudo nmcli connection delete '{}'\n"
+            "    sudo journalctl --rotate && sudo journalctl --vacuum-time=1s"
+        )
     return 0
 
 

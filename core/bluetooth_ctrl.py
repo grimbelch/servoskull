@@ -5,6 +5,7 @@ Uses pexpect to drive interactive bluetoothctl with prompt synchronization and a
 from __future__ import annotations
 import re
 import subprocess
+import threading
 import time
 
 _last_scan: list[dict] = []
@@ -30,28 +31,41 @@ def _await_connection(check, timeout: float) -> bool:
 
 
 _manager_cache = None
+_manager_failed_at: float = 0.0
+_MANAGER_RETRY_SECS = 60.0
+_manager_lock = threading.Lock()
 
 
 def _manager():
     """The D-Bus manager, started on first use. None when disabled or unreachable.
 
-    Selected by config.BLUETOOTH_BACKEND. The pexpect implementation below stays the
-    fallback: a brand-new Bluetooth stack should not be the only path to the speaker
-    until it has been driven against real hardware.
+    Selected by config.BLUETOOTH_BACKEND. Serialized under `_manager_lock` so
+    concurrent callers can never start two managers, and retried after
+    `_MANAGER_RETRY_SECS` if an early attempt failed before BlueZ was ready.
     """
-    global _manager_cache
+    global _manager_cache, _manager_failed_at
     from core import config
     if str(getattr(config, "BLUETOOTH_BACKEND", "bluetoothctl")).lower() != "dbus":
         return None
-    if _manager_cache is None:
-        try:
-            from core.bt.manager import BluetoothManager
-            m = BluetoothManager()
-            _manager_cache = m if m.start() else False
-        except Exception as e:
-            print(f"[bluetooth] D-Bus backend unavailable ({e}); using bluetoothctl.")
-            _manager_cache = False
-    return _manager_cache or None
+    with _manager_lock:
+        if _manager_cache is False:
+            if (time.monotonic() - _manager_failed_at) < _MANAGER_RETRY_SECS:
+                return None
+            _manager_cache = None
+        if _manager_cache is None:
+            try:
+                from core.bt.manager import BluetoothManager
+                m = BluetoothManager()
+                if m.start():
+                    _manager_cache = m
+                else:
+                    _manager_cache = False
+                    _manager_failed_at = time.monotonic()
+            except Exception as e:
+                print(f"[bluetooth] D-Bus backend unavailable ({e}); using bluetoothctl.")
+                _manager_cache = False
+                _manager_failed_at = time.monotonic()
+        return _manager_cache or None
 
 
 def mgr_rows(mgr) -> list[dict]:
@@ -151,8 +165,12 @@ def scan(timeout: int = 6) -> list[dict]:
 
     mgr = _manager()
     if mgr is not None:
-        snap = mgr.discover(seconds=timeout)
-        _last_scan = _as_rows(snap.devices)
+        try:
+            snap = mgr.discover(seconds=timeout)
+            _last_scan = _as_rows(snap.devices)
+        except Exception as e:
+            print(f"[bluetooth] D-Bus discovery failed ({e}); returning known devices.")
+            _last_scan = mgr_rows(mgr)
         print(f"[bluetooth] Discovered/cached {len(_last_scan)} device(s): "
               f"{[d['name'] for d in _last_scan]}")
         return _last_scan
@@ -260,6 +278,11 @@ def connect(mac: str) -> bool:
         return bool(dev and dev.connected)
 
     if not is_supported():
+        return False
+
+    mac = (mac or "").strip().upper().replace("-", ":")
+    if not _is_mac(mac):
+        print(f"[bluetooth] Refusing invalid MAC address: {mac!r}")
         return False
 
     try:
@@ -394,6 +417,10 @@ def disconnect(identifier: str = "all") -> bool:
             # for one speaker by a name we could not place silenced all of them.
             print(f"[bluetooth] Nothing matches '{identifier}'; no device disconnected. "
                   f"Say 'all' to disconnect every device.")
+            return False
+        target_mac = target_mac.strip().upper().replace("-", ":")
+        if not _is_mac(target_mac):
+            print(f"[bluetooth] Refusing invalid MAC address: {target_mac!r}")
             return False
 
     try:

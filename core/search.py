@@ -1,9 +1,11 @@
 from __future__ import annotations
+from collections import OrderedDict
 import json
 import math
 import os
 import pathlib
 import re
+import threading
 import urllib.request
 
 try:
@@ -343,7 +345,11 @@ _RULES_STOPWORDS = {
     "whfrp", "fantasy", "roleplay", "roleplaying", "old", "world",
 }
 
-_library_cache: dict[str, list] = {}  # folder path -> cached [{title, url, text, headings}]
+# Bound cached offline rules libraries (LRU) so switching tabletop games does not
+# retain every rulebook corpus in RAM forever on a 2 GiB Raspberry Pi.
+_MAX_CACHED_LIBRARIES = 2
+_library_lock = threading.Lock()
+_library_cache: OrderedDict[str, list] = OrderedDict()  # folder path -> [{title, url, text, headings, title_lower, text_lower}]
 
 
 def _extract_headings(text: str) -> list:
@@ -387,14 +393,17 @@ def _spelling_variants(word: str) -> tuple:
 
 
 def _load_rules_library(base: pathlib.Path) -> list:
-    """Load and cache one game's local pages. Empty list if the folder is missing.
+    """Load and cache one game's local pages (LRU-bounded). Empty list if missing.
 
     Prefers manifest.json ({file, title, url, path}); falls back to walking every
     *.md file so a folder of loose Markdown still works (titles/URLs then absent)."""
     key = str(base)
-    cached = _library_cache.get(key)
-    if cached is not None:
-        return cached
+    with _library_lock:
+        cached = _library_cache.get(key)
+        if cached is not None:
+            if isinstance(_library_cache, OrderedDict):
+                _library_cache.move_to_end(key)
+            return cached
 
     idx: list = []
     manifest = base / "manifest.json"
@@ -417,10 +426,25 @@ def _load_rules_library(base: pathlib.Path) -> list:
         except OSError:
             continue
         title = e.get("title") or fp.stem.replace("-", " ").title()
-        idx.append({"title": title, "url": e.get("url", ""), "text": text,
-                    "headings": _extract_headings(text)})
+        # Pre-lowercase once on load so queries never allocate 3x corpus copies per search.
+        idx.append({
+            "title": title,
+            "url": e.get("url", ""),
+            "text": text,
+            "headings": _extract_headings(text),
+            "title_lower": title.lower(),
+            "text_lower": text.lower(),
+        })
 
-    _library_cache[key] = idx
+    with _library_lock:
+        _library_cache[key] = idx
+        if isinstance(_library_cache, OrderedDict):
+            _library_cache.move_to_end(key)
+        while len(_library_cache) > _MAX_CACHED_LIBRARIES:
+            if isinstance(_library_cache, OrderedDict):
+                _library_cache.popitem(last=False)
+            else:
+                _library_cache.pop(next(iter(_library_cache)))
     if idx:
         print(f"[skull] Loaded {len(idx)} local rules pages from {base}")
     return idx
@@ -469,13 +493,18 @@ def _search_rules_library(base: pathlib.Path, query: str, routes: list | None = 
         return any(v in text for v in var[w])
 
     # First pass: document frequency of each query word → IDF (rarer = heavier).
+    # Reuse pre-lowercased strings cached on load instead of copying the full corpus per query.
     n_docs = len(index) or 1
-    corpus = [(p["title"].lower(), p["text"].lower(), p) for p in index]
     df = {w: 0 for w in words}
-    for tl, bl, _ in corpus:
-        combined = tl + " " + bl
+    for p in index:
+        tl = p.get("title_lower")
+        if tl is None:
+            tl = p["title"].lower()
+        bl = p.get("text_lower")
+        if bl is None:
+            bl = p["text"].lower()
         for w in words:
-            if _in(w, combined):
+            if _in(w, tl) or _in(w, bl):
                 df[w] += 1
     idf = {w: math.log(n_docs / (df[w] + 1)) + 1.0 for w in words}
 
@@ -485,7 +514,13 @@ def _search_rules_library(base: pathlib.Path, query: str, routes: list | None = 
     phrase = " ".join(words)
 
     scored = []
-    for tl, bl, page in corpus:
+    for page in index:
+        tl = page.get("title_lower")
+        if tl is None:
+            tl = page["title"].lower()
+        bl = page.get("text_lower")
+        if bl is None:
+            bl = page["text"].lower()
         # Coverage is the dominant signal: the IDF-weighted sum over DISTINCT query
         # words found anywhere on the page (title or body). A page that mentions
         # every rare query word beats one that only shares a single common word —

@@ -8,14 +8,55 @@ render(bezel, mask, now):
   lore/    – larger simulation-driven Warhammer 40k scenes
 """
 
+from collections.abc import Iterator, Mapping
 from PIL import Image
 
 from .classic import RENDERERS as _CLASSIC_RENDERERS
 from .lore import RENDERERS as _LORE_RENDERERS
 
-# Rotation order: classic screensavers first, then lore. A module that failed to
-# import is simply absent from its package's RENDERERS.
-_RENDERERS = {**_CLASSIC_RENDERERS, **_LORE_RENDERERS}
+
+class _ChainedLazyRenderers(Mapping):
+    """Combined classic + lore lazy registry; preserves display order without eager imports."""
+
+    def __init__(self, *sources: Mapping):
+        self._sources = sources
+        seen: set[str] = set()
+        order: list[str] = []
+        for src in sources:
+            for name in src:
+                if name not in seen:
+                    seen.add(name)
+                    order.append(name)
+        self._order = tuple(order)
+        self._known = frozenset(order)
+
+    def get(self, key: str, default=None):
+        for src in self._sources:
+            if key in src:
+                fn = src.get(key)
+                if fn is not None:
+                    return fn
+        return default
+
+    def __getitem__(self, key: str):
+        fn = self.get(key)
+        if fn is None:
+            raise KeyError(key)
+        return fn
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._known
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._order)
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+
+# Rotation order: classic screensavers first, then lore. Submodules are imported
+# lazily on first render so startup stays lean on 2 GiB Raspberry Pi units.
+_RENDERERS: Mapping = _ChainedLazyRenderers(_CLASSIC_RENDERERS, _LORE_RENDERERS)
 
 # Master list of all available screensaver animations
 SCREENSAVER_ANIMS = list(_RENDERERS)

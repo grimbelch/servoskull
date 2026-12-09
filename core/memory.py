@@ -135,11 +135,13 @@ def extract_and_store(
             else f"{speaker_name} (GUEST - NOT OWNER)" if speaker_name
             else "Unknown/Unregistered (NOT OWNER)"
         )
+        fast_model = getattr(config, "CLAUDE_FAST_MODEL", None) or None
         raw = _llm.simple(
             _EXTRACT_SYSTEM,
             f"Already known facts:\n{existing_block}\n\n"
             f"New exchange:\nSpeaker: {speaker_desc}\nUser said: {user_text}\nAssistant replied: {assistant_text}",
             max_tokens=400,
+            model=fast_model,
         ).strip()
         
         # Models sometimes wrap JSON in a ```json fence — strip it before parsing.

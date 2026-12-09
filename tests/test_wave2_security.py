@@ -22,6 +22,8 @@ def test_no_committed_secrets_or_personal_tailnet_domain():
 
     web_src = (root / "core/web.py").read_text(encoding="utf-8")
     assert not re.search(r"\.ts\.net\b", web_src), "Hardcoded Tailscale domain found in core/web.py"
+    index_src = (root / "core/static/index.html").read_text(encoding="utf-8")
+    assert not re.search(r"\.ts\.net\b", index_src), "Hardcoded Tailscale domain found in core/static/index.html"
 
     schema_src = (root / "core/tools_schema.py").read_text(encoding="utf-8")
     assert not re.search(r"192\.168\.\d+\.\d+", schema_src), "LAN IP leaked in core/tools_schema.py"

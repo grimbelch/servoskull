@@ -20,12 +20,16 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Callable
 
 PRINT_DONE = "print_done"
 PRINT_ERROR = "print_error"
 MISSED = "missed"
+
+# Bound withheld silent-mode announcements kept in RAM while still tracking total count.
+_MAX_MISSED = 50
 
 
 @dataclass
@@ -37,7 +41,8 @@ class Notice:
 
 _lock = threading.Lock()
 _items: dict[str, Notice] = {}
-_missed: list[str] = []
+_missed: deque[str] = deque(maxlen=_MAX_MISSED)
+_missed_total: int = 0
 _clear_hooks: dict[str, list[Callable[[], None]]] = {}
 _present: Callable[[], bool | None] = lambda: None
 
@@ -64,17 +69,21 @@ def add(kind: str, text: str) -> None:
 
 def add_missed(text: str) -> None:
     """An announcement silent mode dropped. Held as one notice, counting them."""
+    global _missed_total
     with _lock:
         _missed.append(text)
-        n = len(_missed)
+        _missed_total += 1
+        n = _missed_total
         _items[MISSED] = Notice(MISSED, f"{n} announcement(s) withheld in silent mode", time.time())
 
 
 def clear(kind: str, why: str = "") -> bool:
+    global _missed_total
     with _lock:
         gone = _items.pop(kind, None)
         if kind == MISSED:
             _missed.clear()
+            _missed_total = 0
     if gone is None:
         return False
     print(f"[notices] Cleared {kind}{f' ({why})' if why else ''}.")

@@ -1118,18 +1118,36 @@ def _tool_whfrp_read_section(i):
         conn.close()
 
 
+_ALLOWED_MODULE_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+
 def _tool_whfrp_show_module_image(i):
-    img = i.get("image_path")
+    img = str(i.get("image_path") or "").strip()
     if not img:
         return {"error": "image_path is required"}
     from pathlib import Path
-    img_path = Path(__file__).resolve().parent.parent.parent / img.lstrip("/")
-    if not img_path.exists():
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    try:
+        img_path = (repo_root / img.lstrip("/")).resolve()
+        img_path.relative_to(repo_root)
+    except (ValueError, OSError):
+        return {"error": "Invalid image_path"}
+    if img_path.suffix.lower() not in _ALLOWED_MODULE_IMAGE_EXTS or not img_path.is_file():
         return {"error": "Image not found"}
 
-    from core import web
-    web._command_queue.put({"type": "show_image", "url": img})
-    return {"status": "success", "message": f"Image {img} broadcasted to players.", "url": img}
+    # Project onto the eye display (which also exposes it via /api/custom_image.jpg
+    # and /api/state) rather than putting a dict onto web._command_queue, which
+    # core.main expects to contain (text, speaker, authenticated) command tuples.
+    try:
+        from PIL import Image
+        from core import display
+        with Image.open(img_path) as raw:
+            pil_img = raw.convert("RGB")
+        if not display.display_pil_image(pil_img, duration=30.0, reveal=True):
+            return {"error": "Eye display could not show the image"}
+    except Exception as e:
+        return {"error": f"Failed to display module image: {e}"}
+    return {"status": "success", "message": f"Image {img} displayed on ocular view.", "url": img}
 
 
 

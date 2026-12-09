@@ -48,27 +48,46 @@ _SCOPES = " ".join([
 ])
 
 _sp: spotipy.Spotify | None = None
+_sp_key: tuple[str, str, str] | None = None
+_sp_lock = threading.Lock()
+
+
+def reset_client() -> None:
+    """Drop the cached Spotify client so the next call re-initializes OAuth."""
+    global _sp, _sp_key
+    with _sp_lock:
+        _sp = None
+        _sp_key = None
 
 
 def _client() -> spotipy.Spotify:
-    global _sp
-    if _sp is None:
-        try:
-            _sp = spotipy.Spotify(auth_manager=SpotifyOAuth(
-                client_id=config.SPOTIFY_CLIENT_ID,
-                client_secret=config.SPOTIFY_CLIENT_SECRET,
-                redirect_uri=config.SPOTIFY_REDIRECT_URI,
-                scope=_SCOPES,
-                open_browser=False,
-                cache_path=str(config.data_path(".spotify_cache")),
-            ))
-        except (EOFError, OSError, Exception) as e:
-            # Running headlessly — OAuth interactive flow is not available.
-            # Raise as a SpotifyException so callers can handle it cleanly
-            # without crashing the whole service process.
-            print(f"[spotify] Auth init failed (headless environment?): {e}")
-            raise spotipy.SpotifyException(0, -1, f"Spotify auth unavailable: {e}")
-    return _sp
+    global _sp, _sp_key
+    want = (
+        str(getattr(config, "SPOTIFY_CLIENT_ID", "") or ""),
+        str(getattr(config, "SPOTIFY_CLIENT_SECRET", "") or ""),
+        str(getattr(config, "SPOTIFY_REDIRECT_URI", "") or ""),
+    )
+    with _sp_lock:
+        if _sp is None or _sp_key != want:
+            try:
+                _sp = spotipy.Spotify(auth_manager=SpotifyOAuth(
+                    client_id=want[0],
+                    client_secret=want[1],
+                    redirect_uri=want[2],
+                    scope=_SCOPES,
+                    open_browser=False,
+                    cache_path=str(config.data_path(".spotify_cache")),
+                ))
+                _sp_key = want
+            except (EOFError, OSError, Exception) as e:
+                # Running headlessly — OAuth interactive flow is not available.
+                # Raise as a SpotifyException so callers can handle it cleanly
+                # without crashing the whole service process.
+                print(f"[spotify] Auth init failed (headless environment?): {e}")
+                _sp = None
+                _sp_key = None
+                raise spotipy.SpotifyException(0, -1, f"Spotify auth unavailable: {e}")
+        return _sp
 
 
 def _normalize_name(name: str) -> str:

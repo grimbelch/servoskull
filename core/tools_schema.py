@@ -290,11 +290,11 @@ def build_tools() -> list[dict]:
             "properties": {
                 "sensitivity_level": {
                     "type": "string",
-                    "description": "Predefined sensitivity level e.g. 'high' (more sensitive pickup), 'medium' (standard), 'low' (higher noise rejection)",
+                    "description": "Predefined sensitivity level e.g. 'high' (more sensitive pickup, 120 RMS), 'medium' (standard default, 180 RMS), 'low' (higher noise rejection, 320 RMS), or 'more'/'less' to step by 40.",
                 },
                 "silence_threshold": {
                     "type": "integer",
-                    "description": "Explicit RMS silence threshold e.g. 300 (very sensitive), 500 (normal), 800 (high noise rejection)",
+                    "description": "Explicit RMS silence threshold in the 80-600 range (lower = more sensitive): e.g. 120 (sensitive), 180 (normal default), 320 (noisy room).",
                 },
             },
             "required": [],
@@ -600,15 +600,7 @@ def build_tools() -> list[dict]:
     },
     {
         "name": "refresh_voice_cache",
-        "description": "Refresh, clear, or rebuild pre-compiled cached ElevenLabs voice files and phrases. Use when user says 'refresh voice', 'clear voice cache', etc.",
-        "input_schema": {
-            "type": "object",
-            "properties": {}
-        }
-    },
-    {
-        "name": "rebuild_sounds",
-        "description": "Clear and rebuild all spoken voice phrases (boot phrase, wake phrases, cogitating phrases) using the active ElevenLabs voice. Sound effects remain unchanged. Use when user says 'rebuild sounds', 'rebuild your sounds', 'rebuild voice phrases', 'regenerate speech phrases', etc.",
+        "description": "Refresh, clear, or rebuild all pre-compiled cached ElevenLabs spoken voice phrases (boot phrase, wake phrases, cogitating phrases; sound effects remain unchanged). Use when the user says 'refresh voice', 'clear voice cache', 'rebuild sounds', 'rebuild voice phrases', or 'regenerate speech phrases'.",
         "input_schema": {
             "type": "object",
             "properties": {}
@@ -692,25 +684,6 @@ def build_tools() -> list[dict]:
                 }
             },
             "required": ["personality"]
-        }
-    },
-    {
-        "name": "rotate_display",
-        "description": "Adjust or set the fine rotation offset of the eye display screen in degrees.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "degrees": {
-                    "type": "number",
-                    "description": "Degrees to rotate. Positive numbers rotate clockwise / right, negative numbers rotate counter-clockwise / left."
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": ["relative", "absolute"],
-                    "description": "Whether to rotate relative to current position (default: relative) or set an absolute angle (absolute)."
-                }
-            },
-            "required": ["degrees"]
         }
     },
     {

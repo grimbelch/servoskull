@@ -7,6 +7,13 @@ Wants=network-online.target
 Type=simple
 User=__USER__
 UMask=0077
+# Note: do NOT set ProtectKernelTunables or ProtectKernelModules here; in
+# systemd v257 non-root units they implicitly enable NoNewPrivileges=yes, which
+# breaks sudo -n /usr/local/sbin/omega7-ctl for self-update/reboot/shutdown.
+PrivateTmp=yes
+ProtectControlGroups=yes
+MemoryHigh=1536M
+MemoryMax=1792M
 WorkingDirectory=__HOME__/Servoskull
 EnvironmentFile=-__HOME__/Servoskull/.env
 Environment="HOME=__HOME__"

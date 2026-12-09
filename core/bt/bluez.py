@@ -46,9 +46,56 @@ class BluezBus:
             root = self._bus.get_proxy_object(BLUEZ, "/", intro)
             self._manager = root.get_interface(OBJECT_MANAGER)
         except Exception as e:
+            await self.close()
             raise BluezUnavailable(str(e)) from e
         self._manager.on_interfaces_added(self._changed_2)
         self._manager.on_interfaces_removed(self._changed_2)
+        await self._subscribe_properties_changed()
+
+    async def _subscribe_properties_changed(self) -> None:
+        """Subscribe to BlueZ PropertiesChanged signals so disconnects and state
+        transitions trigger an immediate reconcile rather than waiting for the tick."""
+        try:
+            from dbus_fast import Message
+            rule = (
+                f"type='signal',sender='{BLUEZ}',"
+                f"interface='{PROPERTIES}',member='PropertiesChanged'"
+            )
+            await self._bus.call(
+                Message(
+                    destination="org.freedesktop.DBus",
+                    path="/org/freedesktop/DBus",
+                    interface="org.freedesktop.DBus",
+                    member="AddMatch",
+                    signature="s",
+                    body=[rule],
+                )
+            )
+            self._bus.add_message_handler(self._on_dbus_message)
+        except Exception as e:
+            print(f"[bt] Could not subscribe to PropertiesChanged ({e}); relying on tick.")
+
+    _RELEVANT_PROPS = frozenset({
+        "Connected", "Paired", "Trusted", "Powered", "Discovering", "ServicesResolved",
+    })
+
+    def _on_dbus_message(self, msg) -> bool:
+        try:
+            from dbus_fast import MessageType
+            if (
+                msg.message_type == MessageType.SIGNAL
+                and msg.interface == PROPERTIES
+                and msg.member == "PropertiesChanged"
+                and msg.body
+                and len(msg.body) >= 2
+                and msg.body[0] in (ADAPTER_IFACE, DEVICE_IFACE)
+                and isinstance(msg.body[1], dict)
+                and any(k in self._RELEVANT_PROPS for k in msg.body[1])
+            ):
+                self._changed_2()
+        except Exception:
+            pass
+        return False
 
     async def close(self) -> None:
         if self._bus is not None:

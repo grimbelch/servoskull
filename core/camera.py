@@ -182,7 +182,8 @@ def _ask_vision(
 ) -> str:
     from core import llm
     sys_prompt, user_prompt = _get_vision_prompt(detected_name, extra_names=extra_names)
-    return llm.vision(sys_prompt, jpeg_bytes, user_prompt, max_tokens=150)
+    fast_model = getattr(config, "CLAUDE_FAST_MODEL", None) or None
+    return llm.vision(sys_prompt, jpeg_bytes, user_prompt, max_tokens=150, model=fast_model)
 
 
 def _run_observation(jpeg_bytes: bytes) -> None:

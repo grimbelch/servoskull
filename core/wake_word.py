@@ -15,8 +15,7 @@ import numpy as np
 import sounddevice as sd
 from scipy.signal import resample_poly
 from openwakeword.model import Model
-from core import watchdog
-from core.config import WAKE_WORD_MODEL, MIC_DEVICE_INDEX, WAKE_WORD_THRESHOLD
+from core import config, watchdog
 
 TARGET_RATE = 16000
 CHUNK = 1280  # 80 ms at 16 kHz — minimum required by openwakeword
@@ -24,7 +23,22 @@ CHUNK = 1280  # 80 ms at 16 kHz — minimum required by openwakeword
 # False triggers are only fixable by retraining the model on the room noise that
 # causes them, and that needs the actual audio, not just the score in the log.
 _CAPTURE_CHUNKS = 25
-THRESHOLD = WAKE_WORD_THRESHOLD
+
+# Backwards-compatible module attribute for tests that monkeypatch wake_word.WAKE_WORD_MODEL.
+_INITIAL_WAKE_WORD_MODEL = config.WAKE_WORD_MODEL
+WAKE_WORD_MODEL = _INITIAL_WAKE_WORD_MODEL
+
+
+def _wake_word_model() -> str:
+    """Resolve the active wake-word model dynamically from config while respecting
+    direct test monkeypatches of wake_word.WAKE_WORD_MODEL."""
+    if WAKE_WORD_MODEL != _INITIAL_WAKE_WORD_MODEL:
+        return str(WAKE_WORD_MODEL)
+    return str(getattr(config, "WAKE_WORD_MODEL", WAKE_WORD_MODEL))
+
+
+def _mic_device_index() -> int:
+    return int(getattr(config, "MIC_DEVICE_INDEX", -1))
 
 # Build the openWakeWord model ONCE and reuse it. Constructing a Model spins up
 # onnxruntime inference sessions in native code; doing that on every call (this
@@ -32,6 +46,7 @@ THRESHOLD = WAKE_WORD_THRESHOLD
 # sessions and segfaults / "free(): invalid pointer" the interpreter. Access is
 # sequential in practice, but the lock guards the lazy init against a rare race.
 _model = None
+_model_path: str | None = None
 _model_lock = threading.Lock()
 # Serializes ONNX Runtime predict()/reset() on the shared openWakeWord Model so a
 # winding-down barge-in listener and a starting idle listener never invoke it concurrently.
@@ -97,11 +112,13 @@ def pop_last_wake_audio(max_age_secs: float = _WAKE_ASSIST_TTL_SECS) -> bytes | 
 
 
 def _get_model() -> Model:
-    global _model
+    global _model, _model_path
+    raw_model = _wake_word_model()
+    m_path = os.path.abspath(raw_model) if os.path.exists(raw_model) else raw_model
     with _model_lock:
-        if _model is None:
-            m_path = os.path.abspath(WAKE_WORD_MODEL) if os.path.exists(WAKE_WORD_MODEL) else WAKE_WORD_MODEL
+        if _model is None or _model_path != m_path:
             _model = Model(wakeword_models=[m_path], inference_framework="onnx")
+            _model_path = m_path
     return _model
 
 
@@ -151,7 +168,8 @@ class _DefaultCapture:
     name = "default"
 
     def __init__(self):
-        self._native = _native_rate(MIC_DEVICE_INDEX)
+        self._dev_idx = _mic_device_index()
+        self._native = _native_rate(self._dev_idx)
         self._q: queue.Queue = queue.Queue()
         self._stream = None
         self.rate_label = f"{self._native}Hz"
@@ -161,7 +179,7 @@ class _DefaultCapture:
             self._q.put(indata.copy())
 
         native_chunk = int(CHUNK * self._native / TARGET_RATE)
-        dev = MIC_DEVICE_INDEX if MIC_DEVICE_INDEX >= 0 else None
+        dev = self._dev_idx if self._dev_idx >= 0 else None
         self._stream = sd.InputStream(samplerate=self._native, channels=1, dtype="int16",
                                       blocksize=native_chunk, device=dev, callback=_cb)
         self._stream.__enter__()
@@ -269,7 +287,7 @@ def _capture_for(threshold) -> object:
 
 def wake_term() -> str:
     """The word the model listens for, from its filename: servitor.onnx -> servitor."""
-    return pathlib.Path(str(WAKE_WORD_MODEL)).stem.replace("_", " ").lower()
+    return pathlib.Path(_wake_word_model()).stem.replace("_", " ").lower()
 
 
 def text_contains_wake_word(text: str) -> bool:
@@ -305,10 +323,9 @@ def wait_for_wake_word(on_detected=None, cancel=None, threshold=None) -> bool:
     _recent: deque = deque(maxlen=_CAPTURE_CHUNKS)
 
     mode = "idle" if threshold is None else "barge-in"
-    from core import config as _c0  # live read, as the per-chunk threshold is
-    shown = float(getattr(_c0, "WAKE_WORD_THRESHOLD", 0.65)) if threshold is None else threshold
+    shown = float(getattr(config, "WAKE_WORD_THRESHOLD", 0.65)) if threshold is None else threshold
     capture = _capture_for(threshold)
-    print(f"[skull] Listening for wake word ({WAKE_WORD_MODEL}) at {capture.rate_label} "
+    print(f"[skull] Listening for wake word ({_wake_word_model()}) at {capture.rate_label} "
           f"[{mode}, threshold {shown:.2f}, {capture.name}]...")
     try:
         with capture:

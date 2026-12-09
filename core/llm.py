@@ -27,7 +27,7 @@ def run_conversation(*, system: str, history: list[dict], user_text: str,
                      slow_tools=frozenset(), parallel_tools=frozenset(),
                      on_before_tools=None, max_tokens: int = 4096,
                      system_suffix: str | None = None, long_cache: bool = False,
-                     on_text=None) -> str:
+                     on_text=None, model: str | None = None) -> str:
     """Run the full tool-use loop and return the final assistant text.
 
     execute_tool(name, input_dict) -> str        runs one tool, returns its result
@@ -48,6 +48,7 @@ def run_conversation(*, system: str, history: list[dict], user_text: str,
                                                   returned text is exactly the concatenation of what
                                                   on_text received, so a caller that speaks the deltas
                                                   has spoken the whole reply
+    model                                         optional model override (e.g. CLAUDE_FAST_MODEL)
     """
     return _provider().run_conversation(
         system=system, system_suffix=system_suffix, long_cache=long_cache,
@@ -55,17 +56,19 @@ def run_conversation(*, system: str, history: list[dict], user_text: str,
         tools=tools, execute_tool=execute_tool, on_tool_use=on_tool_use,
         slow_tools=slow_tools, parallel_tools=parallel_tools,
         on_before_tools=on_before_tools, max_tokens=max_tokens, on_text=on_text,
+        model=model,
     )
 
 
-def simple(system: str, user: str, max_tokens: int = 300) -> str:
+def simple(system: str, user: str, max_tokens: int = 300, *, model: str | None = None) -> str:
     """Single-shot completion with a system prompt and one user message."""
-    return _provider().simple(system, user, max_tokens)
+    return _provider().simple(system, user, max_tokens, model=model)
 
 
-def vision(system: str, jpeg_bytes: bytes, prompt: str, max_tokens: int = 150) -> str:
+def vision(system: str, jpeg_bytes: bytes, prompt: str, max_tokens: int = 150,
+           *, model: str | None = None) -> str:
     """Describe a JPEG image given a system prompt and instruction."""
-    return _provider().vision(system, jpeg_bytes, prompt, max_tokens)
+    return _provider().vision(system, jpeg_bytes, prompt, max_tokens, model=model)
 
 
 # ── Prompt caching helpers ────────────────────────────────────────────────────
@@ -99,6 +102,13 @@ _ONE_SHOT_CONFIG = {"effort": "low"}
 
 
 _OMIT_THINKING_PREFIXES = ("claude-opus-5-5", "claude-fable-", "claude-mythos-")
+_NO_EFFORT_PREFIXES = ("claude-haiku-4-", "claude-3-")
+
+
+def _is_model_rejection(exc: BaseException) -> bool:
+    """True if an Anthropic error indicates the requested model or model-specific
+    option was rejected (HTTP 400 or 404), warranting a fallback to CLAUDE_MODEL."""
+    return getattr(exc, "status_code", None) in (400, 404)
 
 
 def _conversation_thinking_kwargs(model: str | None = None) -> dict:
@@ -107,25 +117,50 @@ def _conversation_thinking_kwargs(model: str | None = None) -> dict:
     Anthropic model support:
       - claude-sonnet-5-5*: accepts {"type": "between_tools"} (rejects "disabled")
       - claude-opus-5-5*, claude-fable-*, claude-mythos-*: reject both; omit `thinking`
-      - all other models (Opus 5, Sonnet 5, Haiku 5.5, Claude 4.x/3.x): accept "disabled"
+      - claude-haiku-4-*: accepts "disabled", rejects "between_tools" and output_config.effort
+      - claude-haiku-5-5*: accepts "disabled" and output_config.effort, rejects "between_tools"
+      - all other models: accept "disabled"
     Set CLAUDE_THINKING=low (or medium/high/adaptive/between_tools) in .env to override.
     """
     mode = (getattr(config, "CLAUDE_THINKING", "disabled") or "disabled").strip().lower()
+    m = ((model if model is not None else getattr(config, "CLAUDE_MODEL", "")) or "").strip().lower()
     if mode == "between_tools":
-        return {"thinking": {"type": "between_tools"}}
+        if m.startswith("claude-sonnet-5-5"):
+            return {"thinking": {"type": "between_tools"}}
+        if m.startswith(_OMIT_THINKING_PREFIXES):
+            return {}
+        return {"thinking": {"type": "disabled"}}
     if mode in ("disabled", "off", "none", "false", "0"):
-        m = ((model if model is not None else getattr(config, "CLAUDE_MODEL", "")) or "").strip().lower()
         if m.startswith("claude-sonnet-5-5"):
             return {"thinking": {"type": "between_tools"}}
         if m.startswith(_OMIT_THINKING_PREFIXES):
             return {}
         return {"thinking": {"type": "disabled"}}
     if mode in ("low", "medium", "high"):
+        if m.startswith(_NO_EFFORT_PREFIXES):
+            return {"thinking": {"type": "disabled"}}
         return {"output_config": {"effort": mode}}
     if mode in ("adaptive", "on", "true", "1", "default"):
         return {}
     print(f"[llm] Unknown CLAUDE_THINKING={mode!r}; leaving model default thinking setting.")
     return {}
+
+
+def _one_shot_kwargs(model: str, max_tokens: int) -> dict:
+    """Model-appropriate token/thinking parameters for one-shot simple()/vision() calls.
+
+    Haiku 4.5 does not support `output_config={"effort": ...}` (returns HTTP 400)
+    and accepts `thinking={"type": "disabled"}` directly with no thinking headroom.
+    Sonnet/Opus 5.x use adaptive thinking with `output_config={"effort": "low"}`
+    plus `_THINKING_HEADROOM`.
+    """
+    m = (model or "").strip().lower()
+    if "haiku" in m:
+        return {"max_tokens": max_tokens, "thinking": {"type": "disabled"}}
+    return {
+        "max_tokens": max_tokens + _THINKING_HEADROOM,
+        "output_config": _ONE_SHOT_CONFIG,
+    }
 
 
 def _system_blocks(system: str, *, long_ttl: bool = False) -> list[dict]:
@@ -246,7 +281,8 @@ class _ClaudeProvider:
 
     def run_conversation(self, *, system, system_suffix, history, user_text, tools, execute_tool,
                          on_tool_use, slow_tools, max_tokens, parallel_tools=frozenset(),
-                         on_before_tools=None, long_cache=False, on_text=None):
+                         on_before_tools=None, long_cache=False, on_text=None, model=None):
+        active_model = model or self._model
         system_blocks = _system_blocks(system, long_ttl=long_cache)
         messages = _normalize_messages(history)
         history_end = len(messages) - 1
@@ -273,7 +309,7 @@ class _ClaudeProvider:
         # that has already been spoken, so it belongs in the returned reply too.
         texts: list[str] = []
         rounds = 0
-        thinking_kw = _conversation_thinking_kwargs(self._model)
+        thinking_kw = _conversation_thinking_kwargs(active_model)
         while True:
             watchdog.beat()  # each round is bounded by the request timeout and retries
             # Only place Breakpoint #3 on messages[-1] once inside a tool loop;
@@ -285,11 +321,25 @@ class _ClaudeProvider:
                 # Runaway tool loop: force a plain-text answer from what it has.
                 print(f"[llm] Tool-use limit ({_MAX_TOOL_ROUNDS} rounds) reached — requesting final answer.")
                 extra["tool_choice"] = {"type": "none"}
-            response = self._call_with_retry(
-                on_text=on_text,
-                model=self._model, max_tokens=max_tokens, system=system_blocks,
-                tools=tools, messages=messages, **extra,
-            )
+            try:
+                response = self._call_with_retry(
+                    on_text=on_text,
+                    model=active_model, max_tokens=max_tokens, system=system_blocks,
+                    tools=tools, messages=messages, **extra,
+                )
+            except Exception as e:
+                if active_model != self._model and rounds == 0 and not texts and _is_model_rejection(e):
+                    print(f"[llm] Fast model {active_model!r} rejected ({e}); falling back to {self._model!r}.")
+                    active_model = self._model
+                    thinking_kw = _conversation_thinking_kwargs(active_model)
+                    extra = dict(thinking_kw)
+                    response = self._call_with_retry(
+                        on_text=on_text,
+                        model=active_model, max_tokens=max_tokens, system=system_blocks,
+                        tools=tools, messages=messages, **extra,
+                    )
+                else:
+                    raise
             _log_cache(response, "run_conversation")
             round_text = " ".join(
                 b.text for b in response.content
@@ -394,25 +444,57 @@ class _ClaudeProvider:
                     on_text(block.text)
             return response
 
-    def simple(self, system, user, max_tokens):
-        r = self._call_with_retry(
-            model=self._model, max_tokens=max_tokens + _THINKING_HEADROOM,
-            output_config=_ONE_SHOT_CONFIG, system=_system_blocks(system),
-            messages=[{"role": "user", "content": user}],
-        )
+    def simple(self, system, user, max_tokens, *, model=None):
+        active_model = model or self._model
+        sys_blocks = _system_blocks(system)
+        msgs = [{"role": "user", "content": user}]
+        try:
+            r = self._call_with_retry(
+                model=active_model,
+                system=sys_blocks,
+                messages=msgs,
+                **_one_shot_kwargs(active_model, max_tokens),
+            )
+        except Exception as e:
+            if active_model != self._model and _is_model_rejection(e):
+                print(f"[llm] Fast model {active_model!r} rejected in simple() ({e}); falling back to {self._model!r}.")
+                r = self._call_with_retry(
+                    model=self._model,
+                    system=sys_blocks,
+                    messages=msgs,
+                    **_one_shot_kwargs(self._model, max_tokens),
+                )
+            else:
+                raise
         _log_cache(r, "simple")
         return _one_shot_text(r, "simple")
 
-    def vision(self, system, jpeg_bytes, prompt, max_tokens):
+    def vision(self, system, jpeg_bytes, prompt, max_tokens, *, model=None):
         import base64
+        active_model = model or self._model
         b64 = base64.standard_b64encode(jpeg_bytes).decode()
-        r = self._call_with_retry(
-            model=self._model, max_tokens=max_tokens + _THINKING_HEADROOM,
-            output_config=_ONE_SHOT_CONFIG, system=_system_blocks(system),
-            messages=[{"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64",
-                                             "media_type": "image/jpeg", "data": b64}},
-                {"type": "text", "text": prompt},
-            ]}],
-        )
+        sys_blocks = _system_blocks(system)
+        msgs = [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64",
+                                         "media_type": "image/jpeg", "data": b64}},
+            {"type": "text", "text": prompt},
+        ]}]
+        try:
+            r = self._call_with_retry(
+                model=active_model,
+                system=sys_blocks,
+                messages=msgs,
+                **_one_shot_kwargs(active_model, max_tokens),
+            )
+        except Exception as e:
+            if active_model != self._model and _is_model_rejection(e):
+                print(f"[llm] Fast model {active_model!r} rejected in vision() ({e}); falling back to {self._model!r}.")
+                r = self._call_with_retry(
+                    model=self._model,
+                    system=sys_blocks,
+                    messages=msgs,
+                    **_one_shot_kwargs(self._model, max_tokens),
+                )
+            else:
+                raise
         return _one_shot_text(r, "vision")
