@@ -94,9 +94,18 @@ MOODS: dict[str, dict] = {
 
 _MOOD_NAMES = list(MOODS.keys())
 _DEFAULT = "DUTIFUL"
+# Automatic mood drift cadence: ~1 hour ± 30% (42 to 78 minutes).
+DRIFT_INTERVAL_SECS = 3600.0
+DRIFT_JITTER = 0.30
 _state_lock = threading.RLock()
 _cache: dict | None = None
 _cache_db_path: str | None = None
+
+
+def _next_drift_at(base_ts: float) -> float:
+    low = DRIFT_INTERVAL_SECS * (1.0 - DRIFT_JITTER)
+    high = DRIFT_INTERVAL_SECS * (1.0 + DRIFT_JITTER)
+    return base_ts + random.uniform(low, high)
 
 
 def _get_state() -> dict:
@@ -143,11 +152,13 @@ def set_mood(mood: str) -> str:
     if mood not in MOODS:
         mood = _DEFAULT
 
+    now = time.time()
     with _state_lock:
         state = _get_state()
         prev = state.get("mood", _DEFAULT)
         state["mood"] = mood
-        state["set_at"] = time.time()
+        state["set_at"] = now
+        state["next_drift_at"] = _next_drift_at(now)
         _save_state(state)
 
     if mood != prev:
@@ -156,27 +167,42 @@ def set_mood(mood: str) -> str:
 
 
 def drift() -> str | None:
-    """Maybe shift to a random new mood. Returns new mood name if shifted, else None.
+    """Shift to a random new mood once the scheduled drift window (~1h ± 30%) elapses.
 
-    Probability starts at 25% per call and rises 1% per minute spent in the same
-    mood, capping at 50% after ~25 minutes — so moods shift every 20–60 minutes
-    on average under normal idle cycling.
+    Returns the new mood name if shifted, else None.
     """
-    state = _get_state()
-    current = state.get("mood", _DEFAULT)
-    set_at = float(state.get("set_at", 0.0) or 0.0)
-    # Persisted rows older than this fix stored time.monotonic() (tiny values vs
-    # Unix epoch ~1.7e9); treat those as already aged past the ramp so drift
-    # recovers immediately, and clamp clock skew so prob never drops below 25%.
-    if 0.0 < set_at < 1_000_000_000.0:
-        elapsed_minutes = 25.0
-    elif set_at <= 0.0:
-        elapsed_minutes = 0.0
-    else:
-        elapsed_minutes = max(0.0, (time.time() - set_at) / 60.0)
+    now = time.time()
+    max_wait = DRIFT_INTERVAL_SECS * (1.0 + DRIFT_JITTER)
 
-    prob = min(0.50, 0.25 + elapsed_minutes * 0.01)
-    if random.random() > prob:
+    with _state_lock:
+        state = _get_state()
+        current = state.get("mood", _DEFAULT)
+        set_at = float(state.get("set_at", 0.0) or 0.0)
+        next_at = float(state.get("next_drift_at", 0.0) or 0.0)
+
+        # Persisted rows older than the wall-clock fix stored time.monotonic()
+        # (tiny values vs Unix epoch ~1.7e9); recover immediately by drifting now.
+        if 0.0 < set_at < 1_000_000_000.0:
+            due = True
+        else:
+            changed = False
+            if set_at <= 0.0 or set_at > now:
+                set_at = now
+                state["set_at"] = now
+                next_at = _next_drift_at(now)
+                state["next_drift_at"] = next_at
+                changed = True
+            elif next_at <= 0.0 or next_at > now + max_wait:
+                # Upgrade from pre-schedule rows or recover from backwards clock jump.
+                base = set_at if next_at <= 0.0 else now
+                next_at = _next_drift_at(base)
+                state["next_drift_at"] = next_at
+                changed = True
+            if changed:
+                _save_state(state)
+            due = now >= next_at
+
+    if not due:
         return None
 
     new_mood = random.choice([m for m in _MOOD_NAMES if m != current])

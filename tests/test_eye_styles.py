@@ -95,24 +95,36 @@ def test_mood_switch_respects_sleeping_panel(display, monkeypatch):
     assert len(pokes) == 1                               # awake panel surfaces the new mood eye
 
 
-def test_mood_drift_uses_wall_clock_and_recovers_legacy_monotonic(monkeypatch):
+def test_mood_drift_uses_hourly_jitter_and_recovers_legacy_monotonic(monkeypatch):
     from core import mood
 
+    now = [1_760_000_000.0]
     store = {"mood": "CONTEMPLATIVE", "set_at": 102.7}   # legacy time.monotonic() persisted across reboot
     monkeypatch.setattr(mood, "_get_state", lambda: dict(store))
     monkeypatch.setattr(mood, "_save_state", lambda s: store.update(s))
-    monkeypatch.setattr(mood.time, "time", lambda: 1_760_000_000.0)
-    # 0.45 is below the 0.50 cap for aged legacy rows (would have failed under monotonic mismatch)
-    monkeypatch.setattr(mood.random, "random", lambda: 0.45)
+    monkeypatch.setattr(mood.time, "time", lambda: now[0])
 
+    # Legacy monotonic timestamp recovers immediately and schedules next drift within 1h ± 30%
     shifted = mood.drift()
     assert shifted is not None and shifted != "CONTEMPLATIVE"
-    assert store["set_at"] == 1_760_000_000.0
+    assert store["set_at"] == now[0]
+    delay = store["next_drift_at"] - now[0]
+    assert 3600.0 * 0.70 <= delay <= 3600.0 * 1.30
 
-    # Future-skewed clock must never drop drift probability below the 25% base rate
-    store["set_at"] = 1_760_099_999.0
-    monkeypatch.setattr(mood.random, "random", lambda: 0.20)
-    assert mood.drift() is not None
+    # Must NOT drift before 42 minutes (0.70 * 1h)
+    now[0] += 3600.0 * 0.69
+    assert mood.drift() is None
+
+    # Guaranteed to drift once past 78 minutes (1.30 * 1h)
+    now[0] = store["set_at"] + 3600.0 * 1.31
+    shifted2 = mood.drift()
+    assert shifted2 is not None and shifted2 != shifted
+
+    # Future-skewed clock gets clamped instead of stalling indefinitely
+    store["set_at"] = now[0] + 99_999.0
+    store["next_drift_at"] = now[0] + 199_999.0
+    assert mood.drift() is None
+    assert now[0] + 3600.0 * 0.70 <= store["next_drift_at"] <= now[0] + 3600.0 * 1.30
 
 
 def test_idle_mood_drift_runs_in_silent_mode_but_not_sleep_hours(monkeypatch):
