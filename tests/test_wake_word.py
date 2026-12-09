@@ -343,6 +343,41 @@ def test_dual_source_barge_in_fires_from_aec_when_raw_is_drowned(monkeypatch):
     assert aec_model.resets == 2
 
 
+def test_suppress_raw_keeps_aec_live_and_does_not_kill_listener(monkeypatch):
+    """When the skull says its own wake word, suppress_raw ignores raw-mic self-hits
+    without exiting the listener loop, while echo_cancel.source still catches the user."""
+    from core import config as cfg
+
+    monkeypatch.setattr(cfg, "BARGE_IN_SOURCE", "raw_usb_mic", raising=False)
+    monkeypatch.setattr(cfg, "BARGE_IN_SOURCE_GAIN", 8.0, raising=False)
+    monkeypatch.setattr(cfg, "WAKE_CAPTURE", False, raising=False)
+    monkeypatch.setattr(cfg, "AUDIO_DEBUG", False, raising=False)
+    monkeypatch.setattr(wake_word.watchdog, "beat", lambda: None)
+    monkeypatch.setattr(wake_word, "MIC_STALL_SECS", 2.0)
+    monkeypatch.setattr(wake_word, "_barge_in_aec_source", lambda primary: "echo_cancel.source")
+
+    # Raw mic hits 0.90 while suppressed (must be ignored without stopping);
+    # companion AEC stream hits 0.85 on chunk 2 and fires barge-in cleanly.
+    raw_model = _ScriptedModel([0.90, 0.01, 0.01, 0.01])
+    aec_model = _ScriptedModel([0.05, 0.85])
+    monkeypatch.setattr(wake_word, "_get_model", lambda: raw_model)
+    monkeypatch.setattr(wake_word, "_get_barge_aec_model", lambda: aec_model)
+
+    chunk = (np.ones(wake_word.CHUNK, np.int16) * 500).tobytes()
+    monkeypatch.setattr(wake_word.subprocess, "Popen", lambda cmd, **kw: _FakeProc([chunk] * 4))
+
+    suppress = threading.Event()
+    suppress.set()
+    woke = []
+    fired = wake_word.wait_for_wake_word(
+        on_detected=lambda: woke.append(True),
+        threshold=0.30,
+        suppress_raw=suppress,
+    )
+    assert fired is True
+    assert woke == [True]
+
+
 def test_the_raw_capture_returns_one_chunk_at_a_time(raw_capture):
     block = (np.ones(wake_word.CHUNK, np.int16) * 100).tobytes()
     raw_capture["proc"] = _FakeProc([block, block])

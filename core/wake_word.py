@@ -383,7 +383,7 @@ def text_contains_wake_word(text: str) -> bool:
     return re.search(rf"\b{pattern}", text.lower()) is not None
 
 
-def wait_for_wake_word(on_detected=None, cancel=None, threshold=None) -> bool:
+def wait_for_wake_word(on_detected=None, cancel=None, threshold=None, suppress_raw=None) -> bool:
     """Block until the wake word is detected or cancel is set.
 
     threshold overrides config.WAKE_WORD_THRESHOLD for this listener; the barge-in
@@ -394,6 +394,10 @@ def wait_for_wake_word(on_detected=None, cancel=None, threshold=None) -> bool:
     the echo-cancelled stream cancels continuous streaming TTS bleed (-32 dB) so
     the wake word fires at normal conversational volume, while the raw stream
     covers loud close-up speech if WebRTC AEC attenuates double-talk.
+
+    suppress_raw: optional threading.Event set while the skull itself is speaking
+    a sentence containing the wake word. Suppresses raw-mic hits without stopping
+    the listener loop, while keeping the echo-cancelled stream active.
 
     Returns True if wake word was detected, False if cancelled.
     """
@@ -438,6 +442,11 @@ def wait_for_wake_word(on_detected=None, cancel=None, threshold=None) -> bool:
         if _cfg.AUDIO_DEBUG and (rms > 50 or score > 0.1):
             print(f"[ww] ({tag}) rms={rms:.0f} score={score:.3f} (need >={thr:.2f})")
         if score >= thr:
+            if tag == "barge-in" and suppress_raw is not None and suppress_raw.is_set():
+                print(f"[skull] Ignoring raw-mic wake hit (score={score:.3f}) while speaking the wake word.")
+                with infer_lock:
+                    model.reset()
+                return False
             print(f"[skull] Wake word detected! (score={score:.3f} >= {thr:.2f}, {tag})")
             if mode == "idle":
                 _store_wake_audio(recent_buf)

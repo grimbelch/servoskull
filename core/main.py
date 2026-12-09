@@ -839,6 +839,28 @@ def _load_or_record_boot_wav() -> bytes:
 _speak_seq_lock = threading.RLock()
 
 
+def _wait_for_barge_in(cancel, threshold, suppress_raw=None) -> bool:
+    """Listen for barge-in, passing `suppress_raw` when supported so suppressed
+    raw-mic hits keep listening instead of exiting the barge-in thread."""
+    if suppress_raw is None:
+        return bool(wake_word.wait_for_wake_word(cancel=cancel, threshold=threshold))
+    try:
+        return bool(wake_word.wait_for_wake_word(
+            cancel=cancel,
+            threshold=threshold,
+            suppress_raw=suppress_raw,
+        ))
+    except TypeError:
+        # Backwards-compatible fallback for test doubles without suppress_raw.
+        while not cancel.is_set():
+            if not wake_word.wait_for_wake_word(cancel=cancel, threshold=threshold):
+                return False
+            if not suppress_raw.is_set():
+                return True
+            print("[skull] Ignoring a wake word heard while speaking the wake word.")
+        return False
+
+
 def _speak_clips(clips, on_wake, suppress_barge_in=None, on_interrupt=None) -> bool:
     """Play a sequence of WAV clips while listening for the wake word so the user
     can barge in. `clips` is any iterable; it may block between items while the
@@ -879,18 +901,11 @@ def _speak_clips(clips, on_wake, suppress_barge_in=None, on_interrupt=None) -> b
         _cancel_listener = threading.Event()
 
         def _interrupt_listener():
-            if wake_word.wait_for_wake_word(
-                cancel=_AnyEvent(_cancel_listener, _shutdown_event),
-                threshold=config.WAKE_WORD_THRESHOLD_BARGE_IN,
+            if _wait_for_barge_in(
+                _AnyEvent(_cancel_listener, _shutdown_event),
+                config.WAKE_WORD_THRESHOLD_BARGE_IN,
+                suppress_raw=suppress_barge_in,
             ):
-                # The barge-in listener hears the raw mic, so the echo canceller is
-                # not there to keep the skull from rousing itself. It is told never
-                # to say the wake word and the model scores its voice at 0.02, but if
-                # a line does contain the word, a detection while it plays is far
-                # more likely to be the skull than a person.
-                if suppress_barge_in is not None and suppress_barge_in.is_set():
-                    print("[skull] Ignoring a wake word heard while speaking the wake word.")
-                    return
                 print("[skull] Interrupted — new command incoming.")
                 _stop_play.set()
                 _interrupted.set()
@@ -1014,13 +1029,11 @@ def _speak_pcm_stream(pcm_chunks, on_wake, suppress_barge_in=None, on_first_chun
         _cancel_listener = threading.Event()
 
         def _interrupt_listener():
-            if wake_word.wait_for_wake_word(
-                cancel=_AnyEvent(_cancel_listener, _shutdown_event),
-                threshold=config.WAKE_WORD_THRESHOLD_BARGE_IN,
+            if _wait_for_barge_in(
+                _AnyEvent(_cancel_listener, _shutdown_event),
+                config.WAKE_WORD_THRESHOLD_BARGE_IN,
+                suppress_raw=suppress_barge_in,
             ):
-                if suppress_barge_in is not None and suppress_barge_in.is_set():
-                    print("[skull] Ignoring a wake word heard while speaking the wake word.")
-                    return
                 print("[skull] Interrupted — new command incoming.")
                 _stop_play.set()
                 _interrupted.set()
@@ -1092,6 +1105,8 @@ def _speak_pcm_stream(pcm_chunks, on_wake, suppress_barge_in=None, on_first_chun
 
 
 _SEG_END = object()
+_GUARD_MARK = object()
+_WAKE_GUARD_TAIL_SECS = 2.5
 
 
 class _ReplyStreamer:
@@ -1132,10 +1147,33 @@ class _ReplyStreamer:
         self._abort = False
         self.interrupted = False  # the wake word cut playback short
         self.spoke = False        # at least one chunk/clip was played
-        # Set if any sentence of this reply says the wake word; see _wake_word_guard.
+        # Scoped to sentences that actually say the wake word (+ a short tail);
+        # mutes raw-mic self-triggers while keeping echo_cancel.source live.
         self._wake_guard = threading.Event()
+        self._guard_lock = threading.Lock()
+        self._guard_seq = 0
         threading.Thread(target=self._synth_loop, daemon=True).start()
         threading.Thread(target=self._play_loop, daemon=True).start()
+
+    def _set_wake_guard(self, active: bool) -> None:
+        with self._guard_lock:
+            if active:
+                self._guard_seq += 1
+                self._wake_guard.set()
+                return
+            seq = self._guard_seq
+
+        def _clear_if_current():
+            with self._guard_lock:
+                if self._guard_seq == seq:
+                    self._wake_guard.clear()
+
+        if _WAKE_GUARD_TAIL_SECS <= 0:
+            _clear_if_current()
+        else:
+            t = threading.Timer(_WAKE_GUARD_TAIL_SECS, _clear_if_current)
+            t.daemon = True
+            t.start()
 
     def feed(self, delta: str) -> None:
         """Called by brain.respond() with each text delta from the model."""
@@ -1268,9 +1306,13 @@ class _ReplyStreamer:
                 sentence = item
                 if self._abort or self.interrupted or self._stop_synth.is_set() or not tts.has_speech(sentence):
                     continue
-                if wake_word.text_contains_wake_word(sentence):
-                    self._wake_guard.set()
-                    print("[skull] Reply says the wake word; barge-in is off for the rest of it.")
+                has_wake = wake_word.text_contains_wake_word(sentence)
+                if has_wake:
+                    print("[skull] Sentence says the wake word; muting raw-mic barge-in briefly (AEC remains active).")
+                    if self._use_pcm_stream:
+                        self._put_pcm((_GUARD_MARK, True))
+                    else:
+                        self._clips.put((_GUARD_MARK, True))
                 if self._use_pcm_stream:
                     try:
                         with contextlib.closing(tts.synthesize_stream(sentence)) as gen:
@@ -1282,11 +1324,17 @@ class _ReplyStreamer:
                                         break
                     except Exception as e:
                         print(f"[skull] TTS stream error on sentence: {e}")
+                    finally:
+                        if has_wake and not (self._abort or self.interrupted or self._stop_synth.is_set()):
+                            self._put_pcm((_GUARD_MARK, False))
                 else:
                     try:
                         self._clips.put(tts.synthesize(sentence))
                     except Exception as e:
                         print(f"[skull] TTS error on streamed sentence: {e}")
+                    finally:
+                        if has_wake and not (self._abort or self.interrupted or self._stop_synth.is_set()):
+                            self._clips.put((_GUARD_MARK, False))
         finally:
             if self._use_pcm_stream:
                 self._put_pcm_sentinel(None)
@@ -1316,6 +1364,9 @@ class _ReplyStreamer:
                             if item is None:
                                 eof[0] = True
                                 return
+                            if isinstance(item, tuple) and len(item) == 2 and item[0] is _GUARD_MARK:
+                                self._set_wake_guard(bool(item[1]))
+                                continue
                             if isinstance(item, tuple) and len(item) == 2 and item[0] is _SEG_END:
                                 seg_out[0] = item[1]
                                 return
@@ -1341,6 +1392,9 @@ class _ReplyStreamer:
                             if item is None:
                                 eof[0] = True
                                 return
+                            if isinstance(item, tuple) and len(item) == 2 and item[0] is _GUARD_MARK:
+                                self._set_wake_guard(bool(item[1]))
+                                continue
                             if isinstance(item, tuple) and len(item) == 2 and item[0] is _SEG_END:
                                 seg_out[0] = item[1]
                                 return
@@ -1370,6 +1424,7 @@ class _ReplyStreamer:
             print(f"[skull] Streamed playback error: {e}")
         finally:
             self._stop_synth.set()
+            self._wake_guard.clear()
             self._release_all_segs()
             self._done.set()
 

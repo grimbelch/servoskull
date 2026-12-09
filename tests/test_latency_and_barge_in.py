@@ -286,3 +286,48 @@ def test_h_briefing_records_assistant_turn(monkeypatch):
     assert m._h_briefing(intent, turn) is True
     assert recorded == ["Guardian says music labels exploit fans."]
     assert spoken == ["Guardian says music labels exploit fans."]
+
+
+def test_reply_streamer_wake_guard_clears_for_later_sentences(monkeypatch):
+    """Saying the wake word in sentence 1 must not disable raw-mic barge-in for
+    the rest of a 30-second reply."""
+    m = pytest.importorskip("core.main")
+
+    monkeypatch.setattr(m.cast_audio, "is_configured", lambda: False)
+    monkeypatch.setattr(m.wake_word, "WAKE_WORD_MODEL", "models/Servo_Skull.onnx")
+    monkeypatch.setattr(m.wake_word, "wait_for_wake_word", lambda **kw: False)
+    monkeypatch.setattr(m.watchdog, "beat", lambda: None)
+    monkeypatch.setattr(m, "_WAKE_GUARD_TAIL_SECS", 0.05)
+    for obj, name in (
+        (m.eyes, "on"), (m.eyes, "off"), (m.eyes, "set_amplitude"),
+        (m.display, "on"), (m.display, "idle"), (m.display, "set_amplitude"),
+    ):
+        monkeypatch.setattr(obj, name, lambda *a, **k: None, raising=False)
+
+    observed = []
+    streamer_ref = [None]
+
+    def fake_synth_stream(sentence):
+        # Tag PCM bytes with sentence index so player can inspect _wake_guard state.
+        tag = b"\x01\x00" if "servo-skull" in sentence.lower() else b"\x02\x00"
+        yield (16000, tag * 40)
+
+    def fake_play_pcm_stream(chunks, **kw):
+        for _sr, pcm in chunks:
+            if pcm[:2] == b"\x01\x00":
+                observed.append(("wake_sentence", streamer_ref[0]._wake_guard.is_set()))
+            else:
+                time.sleep(0.12)  # wait past _WAKE_GUARD_TAIL_SECS
+                observed.append(("later_sentence", streamer_ref[0]._wake_guard.is_set()))
+        return True
+
+    monkeypatch.setattr(m.tts, "synthesize_stream", fake_synth_stream)
+    monkeypatch.setattr(m.audio, "play_pcm_stream", fake_play_pcm_stream)
+
+    streamer = m._ReplyStreamer(on_wake=None)
+    streamer_ref[0] = streamer
+    streamer.feed("Why did the servo-skull fail as a footballer? ")
+    streamer.feed("Because the Administratum moved the goalposts to another sector.")
+    streamer.end_of_text()
+    assert streamer.wait(timeout=3.0) is False
+    assert observed == [("wake_sentence", True), ("later_sentence", False)]
