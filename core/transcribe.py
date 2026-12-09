@@ -114,13 +114,56 @@ def local_configured() -> bool:
 def _get_local_client():
     global _local_client, _local_client_url
     if _local_client is None or _local_client_url != config.STT_BASE_URL:
+        import httpx
         from openai import OpenAI
-        # A command takes the GPU well under a second; a longer wait means the
-        # server is down or still loading, and OpenAI can answer instead.
-        _local_client = OpenAI(base_url=config.STT_BASE_URL, api_key="local",
-                               timeout=8.0, max_retries=0)
+        # Fail fast (1.5s connect timeout) when the local Whisper box is offline/asleep,
+        # while allowing up to 8s read time for a live GPU transcription.
+        _local_client = OpenAI(
+            base_url=config.STT_BASE_URL,
+            api_key="local",
+            timeout=httpx.Timeout(8.0, connect=1.5),
+            max_retries=0,
+        )
         _local_client_url = config.STT_BASE_URL
     return _local_client
+
+
+def _trim_wav_silence(wav_bytes: bytes) -> bytes:
+    """Trim long leading/trailing silence via Silero VAD before batch STT upload.
+
+    Only trims when VAD is enabled and the recording exceeds ~1.5 s, keeping
+    padded speech if it saves >= 20% of the payload; falls back cleanly to
+    `wav_bytes` on short clips or any decode/VAD error.
+    """
+    if not wav_bytes or len(wav_bytes) <= 44 or not getattr(config, "VAD_ENABLED", False):
+        return wav_bytes
+    try:
+        import wave
+        import numpy as np
+        from core import audio, vad
+
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+                return wav_bytes
+            sr = wf.getframerate()
+            raw = wf.readframes(wf.getnframes())
+        if sr <= 0 or (len(raw) / (2.0 * sr)) <= 1.5:
+            return wav_bytes
+        pcm16_bytes, _ = audio.resample_pcm(raw, sr, 16000) if sr != 16000 else (raw, 16000)
+        samples = np.frombuffer(pcm16_bytes, dtype=np.int16)
+        trimmed_arr, voiced_secs = vad.trim_silence_span(
+            samples,
+            threshold=float(getattr(config, "VAD_THRESHOLD", 0.5)),
+            pad_chunks=6,
+        )
+        if voiced_secs < 0.4 or trimmed_arr.size == 0:
+            return wav_bytes
+        trimmed_int16 = trimmed_arr.astype(np.int16, copy=False).tobytes()
+        if len(trimmed_int16) >= int(len(pcm16_bytes) * 0.8):
+            return wav_bytes
+        return audio.pcm_to_wav_bytes(trimmed_int16, 16000)
+    except Exception:
+        return wav_bytes
 
 
 def _transcribe_local(wav_bytes: bytes) -> str:
@@ -144,21 +187,23 @@ def transcribe(wav_bytes: bytes) -> str:
     OpenAI key is configured, OpenAI transcribes instead (and the local server is
     skipped for LOCAL_COOLDOWN seconds). Without a key the local error is raised."""
     global _local_retry_at
+    payload = _trim_wav_silence(wav_bytes)
     if local_configured() and time.monotonic() >= _local_retry_at:
         try:
-            return _postprocess(_transcribe_local(wav_bytes), "Local Whisper")
+            return _postprocess(_transcribe_local(payload), "Local Whisper")
         except Exception as e:
             if not config.OPENAI_API_KEY:
                 raise
             _local_retry_at = time.monotonic() + LOCAL_COOLDOWN
             print(f"[stt] Local Whisper failed ({type(e).__name__}: {e}) — using OpenAI "
                   f"for the next {LOCAL_COOLDOWN:.0f}s.")
-    audio_file = io.BytesIO(wav_bytes)
+    audio_file = io.BytesIO(payload)
     audio_file.name = "audio.wav"
     result = _get_client().audio.transcriptions.create(
         model=config.STT_MODEL,
         file=audio_file,
         prompt=_prompt(),
+        language="en",
     )
     return _postprocess(result.text, "Whisper")
 

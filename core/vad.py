@@ -239,3 +239,39 @@ def extract_speech_pcm(
     if not spans:
         return np.zeros(0, dtype=np.float32), 0.0
     return np.ascontiguousarray(np.concatenate(spans), dtype=np.float32), voiced_secs
+
+
+def trim_silence_span(
+    samples_16k,
+    *,
+    threshold: float = 0.45,
+    pad_chunks: int = 6,
+) -> tuple[np.ndarray, float]:
+    """Crop ONLY leading and trailing silence, preserving all interior audio intact.
+
+    Unlike `extract_speech_pcm` (which drops interior silent pauses for speaker
+    embedding), speech-to-text needs continuous interior audio so quiet syllables
+    are never cut and no mid-sentence splice clicks are introduced.
+    """
+    arr = np.asarray(samples_16k)
+    if arr.ndim > 1:
+        arr = arr.reshape(-1)
+    if arr.size == 0:
+        return arr, 0.0
+
+    x = SileroVAD._to_float32(arr)
+    slicer = load_slicer()
+    if slicer is not None:
+        probs = slicer.chunk_probabilities(x)
+        active = probs >= float(threshold)
+    else:
+        active = _energy_speech_mask(x)
+
+    idxs = np.flatnonzero(active)
+    if idxs.size == 0:
+        return arr[:0], 0.0
+
+    voiced_secs = min(arr.size, int(idxs.size) * CHUNK) / float(SAMPLE_RATE)
+    lo = max(0, int(idxs[0]) - pad_chunks) * CHUNK
+    hi = min(arr.size, (int(idxs[-1]) + pad_chunks + 1) * CHUNK)
+    return np.ascontiguousarray(arr[lo:hi]), voiced_secs

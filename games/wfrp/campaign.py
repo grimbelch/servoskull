@@ -27,6 +27,7 @@ import os
 import pathlib
 import random
 import re
+import threading
 from datetime import datetime
 from typing import Any, Optional
 
@@ -637,35 +638,39 @@ def normalize_character(char_dict: dict) -> dict:
 
 # ── IN-PROCESS ACTIVE CAMPAIGN & DB AGGREGATION ──────────────────────────────
 _active_campaign: Optional[dict] = None
+_campaign_lock = threading.RLock()
 
 
 def get_active_campaign() -> Optional[dict]:
     global _active_campaign
-    if _active_campaign is None:
-        c_list = db.list_all_campaigns()
-        if c_list:
-            first_name = c_list[0].get("slug") or c_list[0].get("name")
-            if first_name:
-                _active_campaign = db.get_campaign_dict(first_name)
-    return _active_campaign
+    with _campaign_lock:
+        if _active_campaign is None:
+            c_list = db.list_all_campaigns()
+            if c_list:
+                first_name = c_list[0].get("slug") or c_list[0].get("name")
+                if first_name:
+                    _active_campaign = db.get_campaign_dict(first_name)
+        return _active_campaign
 
 
 def set_active_campaign(name: str) -> Optional[dict]:
     global _active_campaign
-    data = db.get_campaign_dict(name)
-    if data:
-        _active_campaign = data
-    return data
+    with _campaign_lock:
+        data = db.get_campaign_dict(name)
+        if data:
+            _active_campaign = data
+        return data
 
 
 def reload_active() -> Optional[dict]:
     global _active_campaign
-    if _active_campaign is None:
-        return None
-    slug = _active_campaign.get("slug")
-    if slug:
-        _active_campaign = db.get_campaign_dict(slug)
-    return _active_campaign
+    with _campaign_lock:
+        if _active_campaign is None:
+            return None
+        slug = _active_campaign.get("slug")
+        if slug:
+            _active_campaign = db.get_campaign_dict(slug)
+        return _active_campaign
 
 
 def list_campaigns() -> list:
@@ -674,10 +679,11 @@ def list_campaigns() -> list:
 
 def load_campaign(name: str, set_active: bool = True) -> Optional[dict]:
     global _active_campaign
-    data = db.get_campaign_dict(name)
-    if data and set_active:
-        _active_campaign = data
-    return data
+    with _campaign_lock:
+        data = db.get_campaign_dict(name)
+        if data and set_active:
+            _active_campaign = data
+        return data
 
 
 def new_campaign(name: str, adventure: str = "", characters: Optional[list] = None) -> dict:
@@ -692,27 +698,27 @@ def new_campaign(name: str, adventure: str = "", characters: Optional[list] = No
         "current_scene": "",
         "notes": ""
     }
-    saved = db.save_or_upsert_campaign(camp_dict)
-    _active_campaign = saved
-    return saved
+    with _campaign_lock:
+        saved = db.save_or_upsert_campaign(camp_dict)
+        _active_campaign = saved
+        return saved
 
 
 def save_campaign(data: Optional[dict] = None) -> None:
-    global _active_campaign
-    if data is None:
-        data = _active_campaign
-    if data is None:
-        return
-    db.save_or_upsert_campaign(data)
+    with _campaign_lock:
+        target = _active_campaign if data is None else data
+        if target is None:
+            return
+        db.save_or_upsert_campaign(target)
 
 
 def update_field(key: str, value: Any) -> None:
-    global _active_campaign
-    if _active_campaign is None:
-        return
-    old = _active_campaign.get(key)
-    _active_campaign[key] = value
-    save_campaign(_active_campaign)
+    with _campaign_lock:
+        if _active_campaign is None:
+            return
+        old = _active_campaign.get(key)
+        _active_campaign[key] = value
+        save_campaign(_active_campaign)
     # Travel and scene changes are chronicle events in their own right.
     if key in ("current_location", "current_scene") and value and value != old:
         from . import events
@@ -722,23 +728,26 @@ def update_field(key: str, value: Any) -> None:
 
 def add_session_note(note: str) -> None:
     global _active_campaign
-    if _active_campaign is None:
-        return
-    db.add_timeline_event(_active_campaign.get("slug", "shadows-over-reikland"), note)
+    with _campaign_lock:
+        if _active_campaign is None:
+            return
+        slug = _active_campaign.get("slug", "shadows-over-reikland")
+        db.add_timeline_event(slug, note)
+        _active_campaign = db.get_campaign_dict(slug)
     from . import events
     events.try_log("note", note)
-    _active_campaign = db.get_campaign_dict(_active_campaign.get("slug", "shadows-over-reikland"))
 
 
 def upsert_character(char_dict: dict) -> None:
     global _active_campaign
-    if _active_campaign is None:
-        print("[campaign] No active campaign — cannot upsert character.")
-        return
-    norm_char = normalize_character(char_dict)
-    slug = _active_campaign.get("slug", _slug(_active_campaign.get("name", "campaign")))
-    db.upsert_character_record(slug, norm_char)
-    _active_campaign = db.get_campaign_dict(slug)
+    with _campaign_lock:
+        if _active_campaign is None:
+            print("[campaign] No active campaign — cannot upsert character.")
+            return
+        norm_char = normalize_character(char_dict)
+        slug = _active_campaign.get("slug", _slug(_active_campaign.get("name", "campaign")))
+        db.upsert_character_record(slug, norm_char)
+        _active_campaign = db.get_campaign_dict(slug)
 
 
 # ── summary helpers ───────────────────────────────────────────────────────────
@@ -814,8 +823,9 @@ def campaign_summary(data: dict) -> str:
 
 def delete_character(char_name: str) -> None:
     global _active_campaign
-    if _active_campaign is None:
-        return
-    slug = _active_campaign.get("slug", _slug(_active_campaign.get("name", "campaign")))
-    db.delete_character_record(slug, char_name)
-    _active_campaign = db.get_campaign_dict(slug)
+    with _campaign_lock:
+        if _active_campaign is None:
+            return
+        slug = _active_campaign.get("slug", _slug(_active_campaign.get("name", "campaign")))
+        db.delete_character_record(slug, char_name)
+        _active_campaign = db.get_campaign_dict(slug)

@@ -14,6 +14,7 @@ Persisted history is plain {"role", "content"(str)} turns.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import threading
 
 from core import config, watchdog
@@ -23,7 +24,8 @@ from core import config, watchdog
 
 def run_conversation(*, system: str, history: list[dict], user_text: str,
                      tools: list[dict], execute_tool, on_tool_use=None,
-                     slow_tools=frozenset(), max_tokens: int = 4096,
+                     slow_tools=frozenset(), parallel_tools=frozenset(),
+                     on_before_tools=None, max_tokens: int = 4096,
                      system_suffix: str | None = None, long_cache: bool = False,
                      on_text=None) -> str:
     """Run the full tool-use loop and return the final assistant text.
@@ -31,6 +33,11 @@ def run_conversation(*, system: str, history: list[dict], user_text: str,
     execute_tool(name, input_dict) -> str        runs one tool, returns its result
     on_tool_use(slow_names: list[str])            called once per turn before slow tools run
     slow_tools                                    names that should trigger on_tool_use
+    parallel_tools                                explicit allowlist of read-only tools safe to
+                                                  run concurrently when a round emits >1 tool_use
+    on_before_tools()                             optional hook called before executing any round's
+                                                  tools so a live audio streamer can drain and
+                                                  release locks before audio-using tools run
     system_suffix                                 volatile per-turn context (date/speaker/facts/mood).
                                                   Sent with the new user turn, not in the system
                                                   prompt, so tools + system + history stay cacheable
@@ -46,7 +53,8 @@ def run_conversation(*, system: str, history: list[dict], user_text: str,
         system=system, system_suffix=system_suffix, long_cache=long_cache,
         history=history, user_text=user_text,
         tools=tools, execute_tool=execute_tool, on_tool_use=on_tool_use,
-        slow_tools=slow_tools, max_tokens=max_tokens, on_text=on_text,
+        slow_tools=slow_tools, parallel_tools=parallel_tools,
+        on_before_tools=on_before_tools, max_tokens=max_tokens, on_text=on_text,
     )
 
 
@@ -237,7 +245,8 @@ class _ClaudeProvider:
         self._model = config.CLAUDE_MODEL
 
     def run_conversation(self, *, system, system_suffix, history, user_text, tools, execute_tool,
-                         on_tool_use, slow_tools, max_tokens, long_cache=False, on_text=None):
+                         on_tool_use, slow_tools, max_tokens, parallel_tools=frozenset(),
+                         on_before_tools=None, long_cache=False, on_text=None):
         system_blocks = _system_blocks(system, long_ttl=long_cache)
         messages = _normalize_messages(history)
         history_end = len(messages) - 1
@@ -299,8 +308,14 @@ class _ClaudeProvider:
                 return " ".join(texts)
             rounds += 1
 
-            slow = [b.name for b in response.content
-                    if getattr(b, "type", None) == "tool_use" and b.name in slow_tools]
+            tool_blocks = [b for b in response.content if getattr(b, "type", None) == "tool_use"]
+            if tool_blocks and on_before_tools is not None:
+                try:
+                    on_before_tools()
+                except Exception as e:
+                    print(f"[llm] before-tools hook error: {e}")
+
+            slow = [b.name for b in tool_blocks if b.name in slow_tools]
             if slow and on_tool_use is not None:
                 try:
                     on_tool_use(slow)
@@ -308,19 +323,41 @@ class _ClaudeProvider:
                     print(f"[llm] tool-use notify error: {e}")
 
             tool_results = []
-            for block in response.content:
-                if getattr(block, "type", None) != "tool_use":
-                    continue
-                watchdog.beat()
-                result = execute_tool(block.name, dict(block.input))
-                watchdog.beat()
-                if isinstance(result, str) and result.strip():
-                    last_tool_text_result = result.strip()
-                tool_results.append({
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": result,
-                })
+            can_parallel = (
+                len(tool_blocks) > 1
+                and bool(parallel_tools)
+                and all(b.name in parallel_tools for b in tool_blocks)
+            )
+            if not can_parallel:
+                for block in tool_blocks:
+                    watchdog.beat()
+                    result = execute_tool(block.name, dict(block.input))
+                    watchdog.beat()
+                    if isinstance(result, str) and result.strip():
+                        last_tool_text_result = result.strip()
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": result,
+                    })
+            else:
+                # Run explicitly allowlisted read-only tools concurrently while preserving exact order.
+                def _run_block(blk):
+                    return execute_tool(blk.name, dict(blk.input))
+
+                with ThreadPoolExecutor(max_workers=min(4, len(tool_blocks)), thread_name_prefix="llm_tool") as pool:
+                    futures = [pool.submit(_run_block, blk) for blk in tool_blocks]
+                    for block, fut in zip(tool_blocks, futures):
+                        watchdog.beat()
+                        result = fut.result()
+                        watchdog.beat()
+                        if isinstance(result, str) and result.strip():
+                            last_tool_text_result = result.strip()
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": result,
+                        })
             messages.append({"role": "assistant", "content": response.content})
             messages.append({"role": "user", "content": tool_results})
 

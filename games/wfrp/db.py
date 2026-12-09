@@ -12,17 +12,21 @@ and prompt-context helpers for:
 """
 
 from __future__ import annotations
+import contextlib
 import sqlite3
 import json
 import os
 import pathlib
 import datetime
 import re
+import threading
 from typing import Any, Optional, Dict, List
 
 from . import module_schema as _module_schema
 
 _DB_PATH: Optional[pathlib.Path] = None
+_init_lock = threading.Lock()
+_initialized_path: Optional[pathlib.Path] = None
 
 
 def get_db_path() -> pathlib.Path:
@@ -39,18 +43,58 @@ def get_db_path() -> pathlib.Path:
     return _DB_PATH
 
 
-def get_connection() -> sqlite3.Connection:
-    db_path = get_db_path()
-    conn = sqlite3.connect(str(db_path))
+def _open_raw_connection(db_path: pathlib.Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000;")
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
+def _ensure_initialized() -> None:
+    global _initialized_path
+    db_path = get_db_path()
+    if _initialized_path == db_path:
+        return
+    with _init_lock:
+        if _initialized_path == db_path:
+            return
+        init_db()
+        _initialized_path = db_path
+        try:
+            migrate_json_files(_already_init=True)
+        except Exception as e:
+            print(f"[db] WFRP JSON migration warning: {e}")
+
+
+def get_connection(*, _skip_init: bool = False) -> sqlite3.Connection:
+    if not _skip_init:
+        _ensure_initialized()
+    return _open_raw_connection(get_db_path())
+
+
+@contextlib.contextmanager
+def connection(*, _skip_init: bool = False):
+    """Context manager yielding a WFRP SQLite connection and always closing it."""
+    conn = get_connection(_skip_init=_skip_init)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def init_db() -> None:
     """Initialize SQLite database tables if they do not exist."""
-    conn = get_connection()
-    with conn:
+    global _initialized_path
+    db_path = get_db_path()
+    conn = get_connection(_skip_init=True)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+    except Exception:
+        conn.close()
+        raise
+    with contextlib.closing(conn), conn:
         conn.execute('''
             CREATE TABLE IF NOT EXISTS hirelings_catalog (
                 name TEXT PRIMARY KEY,
@@ -308,7 +352,7 @@ def init_db() -> None:
                 conn.execute(f"ALTER TABLE characters ADD COLUMN {col} TEXT DEFAULT {default};")
             except Exception:
                 pass
-    conn.close()
+    _initialized_path = db_path
 
     try:
         seed_armour_catalog()
@@ -328,9 +372,10 @@ def _now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def migrate_json_files() -> None:
+def migrate_json_files(*, _already_init: bool = False) -> None:
     """Scan existing JSON campaign files and import them into SQLite if missing."""
-    init_db()
+    if not _already_init:
+        init_db()
     
     # Search paths for JSON campaign files
     search_dirs = [
@@ -1055,8 +1100,7 @@ def delete_quest(slug: str, quest_id: int) -> None:
 
 
 def seed_armour_catalog() -> None:
-    conn = get_connection()
-    # Official WFRP 4E Core Rulebook Armour Table
+    # Official WFRP 4E Core Rulebook Armour Table (distinct Boiled/Plate breastplates + generic leather tiers)
     armour_items = [
         # Soft Leather
         ("Leather Jack", "Soft Leather", "12/-", 1, "Common", "-", "Arms, Body", 1, "-"),
@@ -1076,33 +1120,36 @@ def seed_armour_catalog() -> None:
         ("Bracers", "Plate", "8GC", 3, "Rare", "-", "Arms", 2, "Impenetrable, Weakpoints"),
         ("Plate Leggings", "Plate", "10GC", 3, "Rare", "-10 Stealth", "Legs", 2, "Impenetrable, Weakpoints"),
         ("Helm", "Plate", "3GC", 2, "Rare", "-20% Perception", "Head", 2, "Impenetrable, Weakpoints"),
+        # Generic armour tiers
+        ("Light Armour", "Leather", "2GC", 1, "Common", "-", "All", 1, "Flexible"),
+        ("Medium Armour", "Leather", "5GC", 5, "Scarce", "-10% Perception -10 Stealth", "All", 2, "Flexible"),
+        ("Heavy Armour", "Leather", "30GC", 6, "Rare", "-20% Perception -20 Stealth", "All", 3, "Impenetrable, Weakpoints"),
     ]
-    with conn:
+    with connection() as conn, conn:
+        # Clean up legacy colliding 'Breastplate' row replaced by distinct Boiled/Plate entries.
+        conn.execute("DELETE FROM armour_catalog WHERE name = 'Breastplate';")
         for name, cat, price, enc, avail, pen, locs, ap, qual in armour_items:
             conn.execute(
                 "INSERT OR REPLACE INTO armour_catalog (name, category, price, encumbrance, availability, penalty, locations, ap, qualities) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
                 (name, cat, price, enc, avail, pen, locs, ap, qual)
             )
-    conn.close()
-
 
 
 def get_hirelings_catalog() -> list[dict]:
-    conn = get_connection()
-    cur = conn.execute("SELECT name, quick_job_cost, daily_cost, weekly_cost, notes FROM hirelings_catalog ORDER BY name ASC")
-    res = []
-    for row in cur:
-        res.append({
-            "name": row[0],
-            "quick_job_cost": row[1],
-            "daily_cost": row[2],
-            "weekly_cost": row[3],
-            "notes": row[4]
-        })
-    return res
+    with connection() as conn:
+        cur = conn.execute("SELECT name, quick_job_cost, daily_cost, weekly_cost, notes FROM hirelings_catalog ORDER BY name ASC")
+        return [
+            {
+                "name": row[0],
+                "quick_job_cost": row[1],
+                "daily_cost": row[2],
+                "weekly_cost": row[3],
+                "notes": row[4],
+            }
+            for row in cur
+        ]
 
 def seed_trappings_catalog() -> None:
-    conn = get_connection()
     items = [
         ("Backpack", "Packs and Containers", "4/10", "2", "Common", "4", "Counts as ‘worn’ when strapped to your back."),
         ("Barrel", "Packs and Containers", "8/–", "6", "Common", "12", "Capacity: 32 gallons of liquid."),
@@ -1279,459 +1326,92 @@ def seed_trappings_catalog() -> None:
         ("Tent", "Miscellaneous Trappings", "12/–", "2", "Scarce", "", "Amedium-sized tent accommodating four people sleeping"),
         ("Tinderbox", "Miscellaneous Trappings", "4/2", "0", "Common", "", ""),
     ]
-    with conn:
+    with connection() as conn, conn:
         for name, cat, price, enc, avail, carries, desc in items:
             conn.execute(
                 "INSERT OR REPLACE INTO trappings_catalog (name, category, price, encumbrance, availability, carries, description) VALUES (?, ?, ?, ?, ?, ?, ?);",
                 (name, cat, price, enc, avail, carries, desc)
             )
 
-def seed_trappings_catalog() -> None:
-    conn = get_connection()
-    items = [
-        ("Backpack", "Packs and Containers", "4/10", "2", "Common", "4", "Counts as ‘worn’ when strapped to your back."),
-        ("Barrel", "Packs and Containers", "8/–", "6", "Common", "12", "Capacity: 32 gallons of liquid."),
-        ("Cask", "Packs and Containers", "3/–", "2", "Common", "4", "Capacity: 10 gallons of liquid."),
-        ("Flask", "Packs and Containers", "5/–", "0", "Common", "0", "Capacity: 1 pint of liquid."),
-        ("Jug", "Packs and Containers", "3/2", "1", "Common", "1", "Capacity: 1 gallon of liquid."),
-        ("Pewter Stein", "Packs and Containers", "4/–", "0", "Common", "0", ""),
-        ("Pouch", "Packs and Containers", "4d", "0", "Common", "1", ""),
-        ("Sack", "Packs and Containers", "1/–", "2", "Common", "4", "Requires 1 hand to carry."),
-        ("Sack, Large", "Packs and Containers", "1/6", "3", "Common", "6", "Requires 1 hand to carry (or 2 hands if full)."),
-        ("Saddlebags", "Packs and Containers", "18/–", "4", "Common", "8", ""),
-        ("Sling Bag", "Packs and Containers", "1/–", "1", "Common", "2", "Counts as ‘worn’ when slung over your shoulder."),
-        ("Scroll Case", "Packs and Containers", "16/–", "0", "Scarce", "0", ""),
-        ("Waterskin", "Packs and Containers", "1/8", "1", "Common", "1", "Capacity: 1 gallon of liquid."),
-        ("Amulet", "Clothing and Accessories", "2d", "0", "Common", "", ""),
-        ("Boots", "Clothing and Accessories", "5/–", "1", "Common", "", ""),
-        ("Cloak", "Clothing and Accessories", "10/–", "1", "Common", "", "Protects wearer against the elements."),
-        ("Clothing", "Clothing and Accessories", "6/–", "1", "Common", "", ""),
-        ("Coat", "Clothing and Accessories", "18/–", "1", "Common", "", "Protects wearer against the elements and extreme cold;"),
-        ("Costume", "Clothing and Accessories", "1GC", "1", "Scarce", "", ""),
-        ("Courtly Garb", "Clothing and Accessories", "12GC", "1", "Scarce", "", "Nobles’ garb features embellishments such as lace"),
-        ("Face Powder", "Clothing and Accessories", "10/–", "0", "Common", "", ""),
-        ("Gloves", "Clothing and Accessories", "4/–", "0", "Common", "", ""),
-        ("Hood or Mask", "Clothing and Accessories", "5/–", "0", "Common", "", ""),
-        ("Jewellery", "Clothing and Accessories", "Varies", "0", "Common", "", "Prices vary by craftsmanship, metal type, and gem"),
-        ("Perfume", "Clothing and Accessories", "10/–", "0", "Common", "", ""),
-        ("Pins (6)", "Clothing and Accessories", "10 s", "0", "Scarce", "", ""),
-        ("Religious Symbol", "Clothing and Accessories", "6/8", "0", "Common", "", ""),
-        ("Robes", "Clothing and Accessories", "2GC", "1", "Common", "", ""),
-        ("Sceptre", "Clothing and Accessories", "8GC", "1", "Rare", "", "The highest-ranking legal officials carry sceptres to"),
-        ("Shoes", "Clothing and Accessories", "5/–", "0", "Common", "", ""),
-        ("Signet Ring", "Clothing and Accessories", "5GC", "0", "Rare", "", "Gold rings with engraved stamps are worn by"),
-        ("Tattoo", "Clothing and Accessories", "4/– +", "0", "Scarce", "", ""),
-        ("Uniform", "Clothing and Accessories", "1GC 2/–", "1", "Scarce", "", ""),
-        ("Walking Cane", "Clothing and Accessories", "3GC", "1", "Common", "", "Polished wooden canes with metal caps are status"),
-        ("Ale, pint", "Food, Drink, and Lodging", "3d", "0", "Common", "", ""),
-        ("Ale, keg", "Food, Drink, and Lodging", "3 s", "2", "Common", "", "Capacity 3 gallons. Empty kegs can be refilled for 18d."),
-        ("Bugman’s XXXXXX Ale, pint", "Food, Drink, and Lodging", "9d", "0", "Exotic", "", ""),
-        ("Food, groceries/day", "Food, Drink, and Lodging", "10d", "1", "Common", "", ""),
-        ("Meal, inn", "Food, Drink, and Lodging", "1/–", "0", "Common", "", ""),
-        ("Rations, 1 day", "Food, Drink, and Lodging", "2/–", "0", "Common", "", ""),
-        ("Room, common/night", "Food, Drink, and Lodging", "10d", "–", "Common", "", ""),
-        ("Room, private/night", "Food, Drink, and Lodging", "10/–", "–", "Common", "", ""),
-        ("Spirits, pint", "Food, Drink, and Lodging", "2/–", "0", "Common", "", ""),
-        ("Stables/night", "Food, Drink, and Lodging", "10d", "–", "Common", "", ""),
-        ("Wine, bottle", "Food, Drink, and Lodging", "10d", "0", "Common", "", ""),
-        ("Wine & Spirits, drink", "Food, Drink, and Lodging", "1/–", "0", "Common", "", ""),
-        ("Abacus", "Tools and Kits", "3/4", "0", "Scarce", "", ""),
-        ("Animal Trap", "Tools and Kits", "2/6", "1", "Common", "", "Used to catch game (see **Gathering Food andHerbs** on page 127)."),
-        ("Antitoxin Kit", "Tools and Kits", "3GC", "0", "Scarce", "", "Contains a small knife, herbs, and a jar of leeches."),
-        ("Boat Hook", "Tools and Kits", "5/–", "1", "Common", "", ""),
-        ("Broom", "Tools and Kits", "10d", "2", "Common", "", ""),
-        ("Bucket", "Tools and Kits", "2/6", "1", "Common", "", ""),
-        ("Chisel", "Tools and Kits", "4/2", "0", "Common", "", ""),
-        ("Comb", "Tools and Kits", "10d", "0", "Common", "", ""),
-        ("Crowbar", "Tools and Kits", "2/6", "1", "Common", "", ""),
-        ("Crutch", "Tools and Kits", "3/–", "2", "Common", "", ""),
-        ("Disguise Kit", "Tools and Kits", "6/6", "0", "Scarce", "", "Contains enough props for four disguises (e.g. wigs"),
-        ("Ear Pick", "Tools and Kits", "2/–", "0", "Scarce", "", ""),
-        ("Fish Hooks (12)", "Tools and Kits", "1/–", "0", "Common", "", ""),
-        ("Floor Brush", "Tools and Kits", "1/6", "0", "Common", "", ""),
-        ("Gavel", "Tools and Kits", "1GC", "0", "Scarce", "", ""),
-        ("Hammer", "Tools and Kits", "3/–", "0", "Common", "", ""),
-        ("Hand Mirror", "Tools and Kits", "1GC 1/6", "0", "Exotic", "", ""),
-        ("Hoe", "Tools and Kits", "4/–", "2", "Common", "", ""),
-        ("Key", "Tools and Kits", "1/–", "0", "Common", "", ""),
-        ("Knife", "Tools and Kits", "8/–", "0", "Common", "", ""),
-        ("Lock Picks", "Tools and Kits", "15/–", "0", "Scarce", "", "An assortment of small, variously-shaped tools"),
-        ("Manacles", "Tools and Kits", "18/–", "0", "Scarce", "", "Prisoners trying to break out of manacles suffer 1"),
-        ("Mop", "Tools and Kits", "1/–", "2", "Common", "", ""),
-        ("Nails (12)", "Tools and Kits", "2d", "0", "Common", "", ""),
-        ("Paint Brush", "Tools and Kits", "4/–", "0", "Common", "", ""),
-        ("Pestle & Mortar", "Tools and Kits", "14/–", "0", "Common", "", ""),
-        ("Pick", "Tools and Kits", "18/–", "1", "Scarce", "", ""),
-        ("Pole (3 yards)", "Tools and Kits", "8/–", "3", "Common", "", ""),
-        ("Quill Pen", "Tools and Kits", "3/–", "0", "Common", "", ""),
-        ("Rake", "Tools and Kits", "4/6", "2", "Common", "", ""),
-        ("Reading Lens", "Tools and Kits", "3GC", "0", "Rare", "", "Glass lenses with handles provide a +20 bonus to"),
-        ("Saw", "Tools and Kits", "6/–", "1", "Common", "", ""),
-        ("Sickle", "Tools and Kits", "1GC", "1", "Common", "", ""),
-        ("Spade", "Tools and Kits", "8/–", "2", "Common", "", ""),
-        ("Spike", "Tools and Kits", "1/–", "0", "Common", "", ""),
-        ("Stamp, engraved", "Tools and Kits", "5GC", "0", "Scarce", "", ""),
-        ("Tongs, steel", "Tools and Kits", "16/–", "0", "Common", "", ""),
-        ("Telescope", "Tools and Kits", "5GC", "0", "Rare", "", ""),
-        ("Tweezers", "Tools and Kits", "1/–", "0", "Scarce", "", ""),
-        ("Writing Kit", "Tools and Kits", "2GC", "0", "Scarce", "", "Contains a quill pen, inkpot, and ink blotter."),
-        ("Book, Apothecary", "Books and Documents", "8GC", "1", "Scarce", "", "Apothecary books are usually hand-written."),
-        ("Book, Art", "Books and Documents", "5GC", "1", "Scarce", "", "Plays, poems, and ballads or perhaps musical"),
-        ("Book, Cryptography", "Books and Documents", "8GC", "1", "Exotic", "", "Where individual ciphers and encryption"),
-        ("Book, Engineer", "Books and Documents", "3GC", "1", "Scarce", "", "The majority of engineering books are pressprinted. Engineering is an advanced science in the Empire,"),
-        ("Book, Law", "Books and Documents", "15GC", "1", "Rare", "", "Laws vary considerably from one region to the next."),
-        ("Book, Magic", "Books and Documents", "20GC", "1", "Exotic", "", "Spell grimoires are usually scribed by wizards, and"),
-        ("Book, Medicine", "Books and Documents", "15GC", "1", "Rare", "", "Medical texts can either be scribed or pressprinted, depending on the authoring physician’s prestige."),
-        ("Book, Religion", "Books and Documents", "1GC", "1", "Common", "", "Religions books come in all forms in the"),
-        ("Guild License", "Books and Documents", "N/A", "0", "N/A", "", "Guild licenses are usually printed on single sheets"),
-        ("Leafet", "Books and Documents", "1/–", "0", "Common", "", ""),
-        ("Legal Document", "Books and Documents", "3/–", "0", "Common", "", "Asimple legal document such as a will, IOU"),
-        ("Map", "Books and Documents", "3GC", "0", "Scarce", "", ""),
-        ("Parchment/sheet", "Books and Documents", "1/–", "0", "Common", "", ""),
-        ("Trade Tools", "Trade Tools and Workshops", "3GC", "1", "Rare", "", ""),
-        ("Workshop", "Trade Tools and Workshops", "80GC", "N/A", "Exotic", "", ""),
-        ("Cart", "Animals and Vehicles", "20GC", "–", "Common", "25", "One driver and one draft animal required."),
-        ("Chicken", "Animals and Vehicles", "5d", "1", "Common", "0", ""),
-        ("Coach", "Animals and Vehicles", "150GC", "–", "Rare", "80", "Two drivers and four horses are standard."),
-        ("Coracle", "Animals and Vehicles", "2GC", "6", "Scarce", "10", "Coracles are small, lightweight boats that accommodate"),
-        ("Destrier", "Animals and Vehicles", "230GC", "–", "Scarce", "20", "Horse trained for war."),
-        ("Dog collar and lead", "Animals and Vehicles", "1/7", "0", "Common", "–", ""),
-        ("Draught Horse", "Animals and Vehicles", "4GC", "–", "Common", "20", ""),
-        ("Homing Pigeons", "Animals and Vehicles", "3/–", "1", "Scarce", "0", ""),
-        ("Hunting Dog", "Animals and Vehicles", "2GC", "–", "Rare", "0", ""),
-        ("Light Warhorse", "Animals and Vehicles", "70GC", "–", "Common", "18", ""),
-        ("Monkey", "Animals and Vehicles", "10GC", "2", "Rare", "1", ""),
-        ("Mule", "Animals and Vehicles", "5GC", "–", "Common", "14", ""),
-        ("Pony", "Animals and Vehicles", "10GC", "–", "Common", "14", ""),
-        ("Riding Horse", "Animals and Vehicles", "15GC", "–", "Common", "16", ""),
-        ("River Barge", "Animals and Vehicles", "225GC", "–", "Rare", "300", "Three crew are standard."),
-        ("Row Boat", "Animals and Vehicles", "6GC", "–", "Scarce", "60", "One rower is standard."),
-        ("Saddle and Harness", "Animals and Vehicles", "6GC", "4", "Common", "–", ""),
-        ("Wagon", "Animals and Vehicles", "75GC", "–", "Common", "30", "One driver and two horses are standard."),
-        ("Worms (6)", "Animals and Vehicles", "1d", "0", "Common", "–", ""),
-        ("Black Lotus", "Drugs and Poisons", "20GC", "0", "Exotic", "", "This deadly plant grows in Southland jungles and is"),
-        ("Heartkill", "Drugs and Poisons", "40GC", "0", "Exotic", "", "Combining the venoms from an Amphisbaena (a rare,"),
-        ("Mad Cap Mushrooms", "Drugs and Poisons", "5GC", "0", "Exotic", "", "These hallucinogenic mushrooms are"),
-        ("Mandrake Root", "Drugs and Poisons", "1GC", "0", "Rare", "", "This highly-addictive deliriant grows under"),
-        ("Moonfower", "Drugs and Poisons", "5GC", "0", "Scarce", "", ""),
-        ("Ranald’s Delight", "Drugs and Poisons", "18/–", "0", "Scarce", "", "This highly-addictive stimulant is a synthetic"),
-        ("Spit", "Drugs and Poisons", "1GC 5/–", "0", "Rare", "", "Extracted from Chameleoleeches found in the marshes of"),
-        ("Weirdroot", "Drugs and Poisons", "4/–", "0", "Rare", "", "One of the most common street-drugs in the"),
-        ("Digestive Tonic", "Herbs and Draughts", "3/–", "0", "Common", "", "Provides +20 to recovery Tests from stomach"),
-        ("Earth Root", "Herbs and Draughts", "5GC", "0", "Scarce", "", "This herb is ingested to negate the effects of Buboes"),
-        ("Faxtoryll", "Herbs and Draughts", "15/–", "0", "Exotic", "", "When smeared on a wound, poultices made from this"),
-        ("Healing Draught", "Herbs and Draughts", "10/–", "0", "Scarce", "", "If you have more than 0 Wounds, recover"),
-        ("Healing Poultice", "Herbs and Draughts", "12/–", "0", "Common", "", "This foul-smelling medicinal wrap is made"),
-        ("Nightshade", "Herbs and Draughts", "3GC", "0", "Rare", "", "Consuming this herb causes the victim to fall into"),
-        ("Salwort", "Herbs and Draughts", "12/–", "0", "Common", "", "When held under someone’s nose, the aroma from a"),
-        ("Vitality Draught", "Herbs and Draughts", "18/–", "0", "Scarce", "", "Drinking this draught instantly removes all"),
-        ("Eye Patch", "Prosthetics", "6d", "0", "Common", "", "Often decorated, an eye patch is used to cover scarred"),
-        ("False Eye", "Prosthetics", "1GC", "0", "Rare", "", "Particularly popular amongst the rich who prefer not"),
-        ("False Leg", "Prosthetics", "16/–", "2", "Scarce", "", "A False Leg (or just a False Foot, for half price),"),
-        ("Gilded Nose", "Prosthetics", "18/–", "0", "Scarce", "", "Though most are made of wood or ceramic, the"),
-        ("Hook", "Prosthetics", "3/4", "1", "Common", "", "You have a hook strapped where you used to have a hand."),
-        ("Engineering Marvel", "Prosthetics", "20GC", "1", "Exotic", "", "Only for the exceedingly rich, you"),
-        ("Wooden teeth", "Prosthetics", "10/–", "0", "Rare", "", "False Teeth are often beautifully carved and"),
-        ("Ball", "Miscellaneous Trappings", "5d", "0", "Common", "", ""),
-        ("Bandage", "Miscellaneous Trappings", "4d", "0", "Common", "", "Asuccessful Heal Test removes +1 extra Bleeding"),
-        ("Baton", "Miscellaneous Trappings", "1/–", "0", "Common", "", ""),
-        ("Bedroll", "Miscellaneous Trappings", "6/–", "1", "Common", "", "Endurance Tests rolled to resist cold exposure (see page"),
-        ("Blanket", "Miscellaneous Trappings", "8d", "0", "Common", "", ""),
-        ("Candle (dozen)", "Miscellaneous Trappings", "1/–", "0", "Common", "", ""),
-        ("Canvas Tarp", "Miscellaneous Trappings", "8/–", "1", "Common", "", ""),
-        ("Chalk", "Miscellaneous Trappings", "10d", "0", "Common", "", ""),
-        ("Charcoal stick", "Miscellaneous Trappings", "10d", "0", "Common", "", ""),
-        ("Cutlery", "Miscellaneous Trappings", "3/6", "0", "Common", "", ""),
-        ("Davrich Lamp", "Miscellaneous Trappings", "2GC", "1", "Rare", "", "Asafety lamp emitting the light of a candle,"),
-        ("Deck of Cards", "Miscellaneous Trappings", "1/–", "0", "Common", "", ""),
-        ("Cooking Pot", "Miscellaneous Trappings", "8/–", "1", "Common", "", ""),
-        ("Cup", "Miscellaneous Trappings", "8d", "0", "Common", "", ""),
-        ("Dice", "Miscellaneous Trappings", "10d", "0", "Common", "", ""),
-        ("Doll", "Miscellaneous Trappings", "2/–", "0", "Common", "", ""),
-        ("Grappling Hook", "Miscellaneous Trappings", "1GC 0/10", "1", "Scarce", "", "Coupled with a rope, allows unscalable"),
-        ("Instrument", "Miscellaneous Trappings", "2GC", "1", "Rare", "", "Various instruments are included in this category."),
-        ("Lamp Oil", "Miscellaneous Trappings", "2/–", "0", "Common", "", "Contains enough fuel for 4 hours of standard use, or"),
-        ("Lantern", "Miscellaneous Trappings", "12/–", "1", "Common", "", "Provides illumination for 20 yards."),
-        ("Storm Lantern", "Miscellaneous Trappings", "1GC", "1", "Scarce", "", "Shutters protect the flame from wind, and also"),
-        ("Match", "Miscellaneous Trappings", "1d", "0", "Common", "", ""),
-        ("Pan", "Miscellaneous Trappings", "7/6", "1", "Common", "", ""),
-        ("Pipe and Tobacco", "Miscellaneous Trappings", "3/4", "0", "Scarce", "", ""),
-        ("Placard", "Miscellaneous Trappings", "1/–", "2", "Common", "", ""),
-        ("Plate", "Miscellaneous Trappings", "1/–", "0", "Common", "", ""),
-        ("Bowl", "Miscellaneous Trappings", "1/–", "0", "Common", "", ""),
-        ("Rags", "Miscellaneous Trappings", "1d", "0", "Common", "", ""),
-        ("Rope, 10 yards", "Miscellaneous Trappings", "8/4", "1", "Common", "", ""),
-        ("Tent", "Miscellaneous Trappings", "12/–", "2", "Scarce", "", "Amedium-sized tent accommodating four people sleeping"),
-        ("Tinderbox", "Miscellaneous Trappings", "4/2", "0", "Common", "", ""),
-    ]
-    with conn:
-        for name, cat, price, enc, avail, carries, desc in items:
-            conn.execute(
-                "INSERT OR REPLACE INTO trappings_catalog (name, category, price, encumbrance, availability, carries, description) VALUES (?, ?, ?, ?, ?, ?, ?);",
-                (name, cat, price, enc, avail, carries, desc)
-            )
-
-def seed_trappings_catalog() -> None:
-    conn = get_connection()
-    items = [
-        ("Backpack", "Packs and Containers", "4/10", "2", "Common", "4", "Counts as ‘worn’ when strapped to your back."),
-        ("Barrel", "Packs and Containers", "8/–", "6", "Common", "12", "Capacity: 32 gallons of liquid."),
-        ("Cask", "Packs and Containers", "3/–", "2", "Common", "4", "Capacity: 10 gallons of liquid."),
-        ("Flask", "Packs and Containers", "5/–", "0", "Common", "0", "Capacity: 1 pint of liquid."),
-        ("Jug", "Packs and Containers", "3/2", "1", "Common", "1", "Capacity: 1 gallon of liquid."),
-        ("Pewter Stein", "Packs and Containers", "4/–", "0", "Common", "0", ""),
-        ("Pouch", "Packs and Containers", "4d", "0", "Common", "1", ""),
-        ("Sack", "Packs and Containers", "1/–", "2", "Common", "4", "Requires 1 hand to carry."),
-        ("Sack, Large", "Packs and Containers", "1/6", "3", "Common", "6", "Requires 1 hand to carry (or 2 hands if full)."),
-        ("Saddlebags", "Packs and Containers", "18/–", "4", "Common", "8", ""),
-        ("Sling Bag", "Packs and Containers", "1/–", "1", "Common", "2", "Counts as ‘worn’ when slung over your shoulder."),
-        ("Scroll Case", "Packs and Containers", "16/–", "0", "Scarce", "0", ""),
-        ("Waterskin", "Packs and Containers", "1/8", "1", "Common", "1", "Capacity: 1 gallon of liquid."),
-        ("Amulet", "Clothing and Accessories", "2d", "0", "Common", "", ""),
-        ("Boots", "Clothing and Accessories", "5/–", "1", "Common", "", ""),
-        ("Cloak", "Clothing and Accessories", "10/–", "1", "Common", "", "Protects wearer against the elements."),
-        ("Clothing", "Clothing and Accessories", "6/–", "1", "Common", "", ""),
-        ("Coat", "Clothing and Accessories", "18/–", "1", "Common", "", "Protects wearer against the elements and extreme cold;"),
-        ("Costume", "Clothing and Accessories", "1GC", "1", "Scarce", "", ""),
-        ("Courtly Garb", "Clothing and Accessories", "12GC", "1", "Scarce", "", "Nobles’ garb features embellishments such as lace"),
-        ("Face Powder", "Clothing and Accessories", "10/–", "0", "Common", "", ""),
-        ("Gloves", "Clothing and Accessories", "4/–", "0", "Common", "", ""),
-        ("Hood or Mask", "Clothing and Accessories", "5/–", "0", "Common", "", ""),
-        ("Jewellery", "Clothing and Accessories", "Varies", "0", "Common", "", "Prices vary by craftsmanship, metal type, and gem"),
-        ("Perfume", "Clothing and Accessories", "10/–", "0", "Common", "", ""),
-        ("Pins (6)", "Clothing and Accessories", "10 s", "0", "Scarce", "", ""),
-        ("Religious Symbol", "Clothing and Accessories", "6/8", "0", "Common", "", ""),
-        ("Robes", "Clothing and Accessories", "2GC", "1", "Common", "", ""),
-        ("Sceptre", "Clothing and Accessories", "8GC", "1", "Rare", "", "The highest-ranking legal officials carry sceptres to"),
-        ("Shoes", "Clothing and Accessories", "5/–", "0", "Common", "", ""),
-        ("Signet Ring", "Clothing and Accessories", "5GC", "0", "Rare", "", "Gold rings with engraved stamps are worn by"),
-        ("Tattoo", "Clothing and Accessories", "4/– +", "0", "Scarce", "", ""),
-        ("Uniform", "Clothing and Accessories", "1GC 2/–", "1", "Scarce", "", ""),
-        ("Walking Cane", "Clothing and Accessories", "3GC", "1", "Common", "", "Polished wooden canes with metal caps are status"),
-        ("Ale, pint", "Food, Drink, and Lodging", "3d", "0", "Common", "", ""),
-        ("Ale, keg", "Food, Drink, and Lodging", "3 s", "2", "Common", "", "Capacity 3 gallons. Empty kegs can be refilled for 18d."),
-        ("Bugman’s XXXXXX Ale, pint", "Food, Drink, and Lodging", "9d", "0", "Exotic", "", ""),
-        ("Food, groceries/day", "Food, Drink, and Lodging", "10d", "1", "Common", "", ""),
-        ("Meal, inn", "Food, Drink, and Lodging", "1/–", "0", "Common", "", ""),
-        ("Rations, 1 day", "Food, Drink, and Lodging", "2/–", "0", "Common", "", ""),
-        ("Room, common/night", "Food, Drink, and Lodging", "10d", "–", "Common", "", ""),
-        ("Room, private/night", "Food, Drink, and Lodging", "10/–", "–", "Common", "", ""),
-        ("Spirits, pint", "Food, Drink, and Lodging", "2/–", "0", "Common", "", ""),
-        ("Stables/night", "Food, Drink, and Lodging", "10d", "–", "Common", "", ""),
-        ("Wine, bottle", "Food, Drink, and Lodging", "10d", "0", "Common", "", ""),
-        ("Wine & Spirits, drink", "Food, Drink, and Lodging", "1/–", "0", "Common", "", ""),
-        ("Abacus", "Tools and Kits", "3/4", "0", "Scarce", "", ""),
-        ("Animal Trap", "Tools and Kits", "2/6", "1", "Common", "", "Used to catch game (see **Gathering Food andHerbs** on page 127)."),
-        ("Antitoxin Kit", "Tools and Kits", "3GC", "0", "Scarce", "", "Contains a small knife, herbs, and a jar of leeches."),
-        ("Boat Hook", "Tools and Kits", "5/–", "1", "Common", "", ""),
-        ("Broom", "Tools and Kits", "10d", "2", "Common", "", ""),
-        ("Bucket", "Tools and Kits", "2/6", "1", "Common", "", ""),
-        ("Chisel", "Tools and Kits", "4/2", "0", "Common", "", ""),
-        ("Comb", "Tools and Kits", "10d", "0", "Common", "", ""),
-        ("Crowbar", "Tools and Kits", "2/6", "1", "Common", "", ""),
-        ("Crutch", "Tools and Kits", "3/–", "2", "Common", "", ""),
-        ("Disguise Kit", "Tools and Kits", "6/6", "0", "Scarce", "", "Contains enough props for four disguises (e.g. wigs"),
-        ("Ear Pick", "Tools and Kits", "2/–", "0", "Scarce", "", ""),
-        ("Fish Hooks (12)", "Tools and Kits", "1/–", "0", "Common", "", ""),
-        ("Floor Brush", "Tools and Kits", "1/6", "0", "Common", "", ""),
-        ("Gavel", "Tools and Kits", "1GC", "0", "Scarce", "", ""),
-        ("Hammer", "Tools and Kits", "3/–", "0", "Common", "", ""),
-        ("Hand Mirror", "Tools and Kits", "1GC 1/6", "0", "Exotic", "", ""),
-        ("Hoe", "Tools and Kits", "4/–", "2", "Common", "", ""),
-        ("Key", "Tools and Kits", "1/–", "0", "Common", "", ""),
-        ("Knife", "Tools and Kits", "8/–", "0", "Common", "", ""),
-        ("Lock Picks", "Tools and Kits", "15/–", "0", "Scarce", "", "An assortment of small, variously-shaped tools"),
-        ("Manacles", "Tools and Kits", "18/–", "0", "Scarce", "", "Prisoners trying to break out of manacles suffer 1"),
-        ("Mop", "Tools and Kits", "1/–", "2", "Common", "", ""),
-        ("Nails (12)", "Tools and Kits", "2d", "0", "Common", "", ""),
-        ("Paint Brush", "Tools and Kits", "4/–", "0", "Common", "", ""),
-        ("Pestle & Mortar", "Tools and Kits", "14/–", "0", "Common", "", ""),
-        ("Pick", "Tools and Kits", "18/–", "1", "Scarce", "", ""),
-        ("Pole (3 yards)", "Tools and Kits", "8/–", "3", "Common", "", ""),
-        ("Quill Pen", "Tools and Kits", "3/–", "0", "Common", "", ""),
-        ("Rake", "Tools and Kits", "4/6", "2", "Common", "", ""),
-        ("Reading Lens", "Tools and Kits", "3GC", "0", "Rare", "", "Glass lenses with handles provide a +20 bonus to"),
-        ("Saw", "Tools and Kits", "6/–", "1", "Common", "", ""),
-        ("Sickle", "Tools and Kits", "1GC", "1", "Common", "", ""),
-        ("Spade", "Tools and Kits", "8/–", "2", "Common", "", ""),
-        ("Spike", "Tools and Kits", "1/–", "0", "Common", "", ""),
-        ("Stamp, engraved", "Tools and Kits", "5GC", "0", "Scarce", "", ""),
-        ("Tongs, steel", "Tools and Kits", "16/–", "0", "Common", "", ""),
-        ("Telescope", "Tools and Kits", "5GC", "0", "Rare", "", ""),
-        ("Tweezers", "Tools and Kits", "1/–", "0", "Scarce", "", ""),
-        ("Writing Kit", "Tools and Kits", "2GC", "0", "Scarce", "", "Contains a quill pen, inkpot, and ink blotter."),
-        ("Book, Apothecary", "Books and Documents", "8GC", "1", "Scarce", "", "Apothecary books are usually hand-written."),
-        ("Book, Art", "Books and Documents", "5GC", "1", "Scarce", "", "Plays, poems, and ballads or perhaps musical"),
-        ("Book, Cryptography", "Books and Documents", "8GC", "1", "Exotic", "", "Where individual ciphers and encryption"),
-        ("Book, Engineer", "Books and Documents", "3GC", "1", "Scarce", "", "The majority of engineering books are pressprinted. Engineering is an advanced science in the Empire,"),
-        ("Book, Law", "Books and Documents", "15GC", "1", "Rare", "", "Laws vary considerably from one region to the next."),
-        ("Book, Magic", "Books and Documents", "20GC", "1", "Exotic", "", "Spell grimoires are usually scribed by wizards, and"),
-        ("Book, Medicine", "Books and Documents", "15GC", "1", "Rare", "", "Medical texts can either be scribed or pressprinted, depending on the authoring physician’s prestige."),
-        ("Book, Religion", "Books and Documents", "1GC", "1", "Common", "", "Religions books come in all forms in the"),
-        ("Guild License", "Books and Documents", "N/A", "0", "N/A", "", "Guild licenses are usually printed on single sheets"),
-        ("Leafet", "Books and Documents", "1/–", "0", "Common", "", ""),
-        ("Legal Document", "Books and Documents", "3/–", "0", "Common", "", "Asimple legal document such as a will, IOU"),
-        ("Map", "Books and Documents", "3GC", "0", "Scarce", "", ""),
-        ("Parchment/sheet", "Books and Documents", "1/–", "0", "Common", "", ""),
-        ("Trade Tools", "Trade Tools and Workshops", "3GC", "1", "Rare", "", ""),
-        ("Workshop", "Trade Tools and Workshops", "80GC", "N/A", "Exotic", "", ""),
-        ("Cart", "Animals and Vehicles", "20GC", "–", "Common", "25", "One driver and one draft animal required."),
-        ("Chicken", "Animals and Vehicles", "5d", "1", "Common", "0", ""),
-        ("Coach", "Animals and Vehicles", "150GC", "–", "Rare", "80", "Two drivers and four horses are standard."),
-        ("Coracle", "Animals and Vehicles", "2GC", "6", "Scarce", "10", "Coracles are small, lightweight boats that accommodate"),
-        ("Destrier", "Animals and Vehicles", "230GC", "–", "Scarce", "20", "Horse trained for war."),
-        ("Dog collar and lead", "Animals and Vehicles", "1/7", "0", "Common", "–", ""),
-        ("Draught Horse", "Animals and Vehicles", "4GC", "–", "Common", "20", ""),
-        ("Homing Pigeons", "Animals and Vehicles", "3/–", "1", "Scarce", "0", ""),
-        ("Hunting Dog", "Animals and Vehicles", "2GC", "–", "Rare", "0", ""),
-        ("Light Warhorse", "Animals and Vehicles", "70GC", "–", "Common", "18", ""),
-        ("Monkey", "Animals and Vehicles", "10GC", "2", "Rare", "1", ""),
-        ("Mule", "Animals and Vehicles", "5GC", "–", "Common", "14", ""),
-        ("Pony", "Animals and Vehicles", "10GC", "–", "Common", "14", ""),
-        ("Riding Horse", "Animals and Vehicles", "15GC", "–", "Common", "16", ""),
-        ("River Barge", "Animals and Vehicles", "225GC", "–", "Rare", "300", "Three crew are standard."),
-        ("Row Boat", "Animals and Vehicles", "6GC", "–", "Scarce", "60", "One rower is standard."),
-        ("Saddle and Harness", "Animals and Vehicles", "6GC", "4", "Common", "–", ""),
-        ("Wagon", "Animals and Vehicles", "75GC", "–", "Common", "30", "One driver and two horses are standard."),
-        ("Worms (6)", "Animals and Vehicles", "1d", "0", "Common", "–", ""),
-        ("Black Lotus", "Drugs and Poisons", "20GC", "0", "Exotic", "", "This deadly plant grows in Southland jungles and is"),
-        ("Heartkill", "Drugs and Poisons", "40GC", "0", "Exotic", "", "Combining the venoms from an Amphisbaena (a rare,"),
-        ("Mad Cap Mushrooms", "Drugs and Poisons", "5GC", "0", "Exotic", "", "These hallucinogenic mushrooms are"),
-        ("Mandrake Root", "Drugs and Poisons", "1GC", "0", "Rare", "", "This highly-addictive deliriant grows under"),
-        ("Moonfower", "Drugs and Poisons", "5GC", "0", "Scarce", "", ""),
-        ("Ranald’s Delight", "Drugs and Poisons", "18/–", "0", "Scarce", "", "This highly-addictive stimulant is a synthetic"),
-        ("Spit", "Drugs and Poisons", "1GC 5/–", "0", "Rare", "", "Extracted from Chameleoleeches found in the marshes of"),
-        ("Weirdroot", "Drugs and Poisons", "4/–", "0", "Rare", "", "One of the most common street-drugs in the"),
-        ("Digestive Tonic", "Herbs and Draughts", "3/–", "0", "Common", "", "Provides +20 to recovery Tests from stomach"),
-        ("Earth Root", "Herbs and Draughts", "5GC", "0", "Scarce", "", "This herb is ingested to negate the effects of Buboes"),
-        ("Faxtoryll", "Herbs and Draughts", "15/–", "0", "Exotic", "", "When smeared on a wound, poultices made from this"),
-        ("Healing Draught", "Herbs and Draughts", "10/–", "0", "Scarce", "", "If you have more than 0 Wounds, recover"),
-        ("Healing Poultice", "Herbs and Draughts", "12/–", "0", "Common", "", "This foul-smelling medicinal wrap is made"),
-        ("Nightshade", "Herbs and Draughts", "3GC", "0", "Rare", "", "Consuming this herb causes the victim to fall into"),
-        ("Salwort", "Herbs and Draughts", "12/–", "0", "Common", "", "When held under someone’s nose, the aroma from a"),
-        ("Vitality Draught", "Herbs and Draughts", "18/–", "0", "Scarce", "", "Drinking this draught instantly removes all"),
-        ("Eye Patch", "Prosthetics", "6d", "0", "Common", "", "Often decorated, an eye patch is used to cover scarred"),
-        ("False Eye", "Prosthetics", "1GC", "0", "Rare", "", "Particularly popular amongst the rich who prefer not"),
-        ("False Leg", "Prosthetics", "16/–", "2", "Scarce", "", "A False Leg (or just a False Foot, for half price),"),
-        ("Gilded Nose", "Prosthetics", "18/–", "0", "Scarce", "", "Though most are made of wood or ceramic, the"),
-        ("Hook", "Prosthetics", "3/4", "1", "Common", "", "You have a hook strapped where you used to have a hand."),
-        ("Engineering Marvel", "Prosthetics", "20GC", "1", "Exotic", "", "Only for the exceedingly rich, you"),
-        ("Wooden teeth", "Prosthetics", "10/–", "0", "Rare", "", "False Teeth are often beautifully carved and"),
-        ("Ball", "Miscellaneous Trappings", "5d", "0", "Common", "", ""),
-        ("Bandage", "Miscellaneous Trappings", "4d", "0", "Common", "", "Asuccessful Heal Test removes +1 extra Bleeding"),
-        ("Baton", "Miscellaneous Trappings", "1/–", "0", "Common", "", ""),
-        ("Bedroll", "Miscellaneous Trappings", "6/–", "1", "Common", "", "Endurance Tests rolled to resist cold exposure (see page"),
-        ("Blanket", "Miscellaneous Trappings", "8d", "0", "Common", "", ""),
-        ("Candle (dozen)", "Miscellaneous Trappings", "1/–", "0", "Common", "", ""),
-        ("Canvas Tarp", "Miscellaneous Trappings", "8/–", "1", "Common", "", ""),
-        ("Chalk", "Miscellaneous Trappings", "10d", "0", "Common", "", ""),
-        ("Charcoal stick", "Miscellaneous Trappings", "10d", "0", "Common", "", ""),
-        ("Cutlery", "Miscellaneous Trappings", "3/6", "0", "Common", "", ""),
-        ("Davrich Lamp", "Miscellaneous Trappings", "2GC", "1", "Rare", "", "Asafety lamp emitting the light of a candle,"),
-        ("Deck of Cards", "Miscellaneous Trappings", "1/–", "0", "Common", "", ""),
-        ("Cooking Pot", "Miscellaneous Trappings", "8/–", "1", "Common", "", ""),
-        ("Cup", "Miscellaneous Trappings", "8d", "0", "Common", "", ""),
-        ("Dice", "Miscellaneous Trappings", "10d", "0", "Common", "", ""),
-        ("Doll", "Miscellaneous Trappings", "2/–", "0", "Common", "", ""),
-        ("Grappling Hook", "Miscellaneous Trappings", "1GC 0/10", "1", "Scarce", "", "Coupled with a rope, allows unscalable"),
-        ("Instrument", "Miscellaneous Trappings", "2GC", "1", "Rare", "", "Various instruments are included in this category."),
-        ("Lamp Oil", "Miscellaneous Trappings", "2/–", "0", "Common", "", "Contains enough fuel for 4 hours of standard use, or"),
-        ("Lantern", "Miscellaneous Trappings", "12/–", "1", "Common", "", "Provides illumination for 20 yards."),
-        ("Storm Lantern", "Miscellaneous Trappings", "1GC", "1", "Scarce", "", "Shutters protect the flame from wind, and also"),
-        ("Match", "Miscellaneous Trappings", "1d", "0", "Common", "", ""),
-        ("Pan", "Miscellaneous Trappings", "7/6", "1", "Common", "", ""),
-        ("Pipe and Tobacco", "Miscellaneous Trappings", "3/4", "0", "Scarce", "", ""),
-        ("Placard", "Miscellaneous Trappings", "1/–", "2", "Common", "", ""),
-        ("Plate", "Miscellaneous Trappings", "1/–", "0", "Common", "", ""),
-        ("Bowl", "Miscellaneous Trappings", "1/–", "0", "Common", "", ""),
-        ("Rags", "Miscellaneous Trappings", "1d", "0", "Common", "", ""),
-        ("Rope, 10 yards", "Miscellaneous Trappings", "8/4", "1", "Common", "", ""),
-        ("Tent", "Miscellaneous Trappings", "12/–", "2", "Scarce", "", "Amedium-sized tent accommodating four people sleeping"),
-        ("Tinderbox", "Miscellaneous Trappings", "4/2", "0", "Common", "", ""),
-    ]
-    with conn:
-        for name, cat, price, enc, avail, carries, desc in items:
-            conn.execute(
-                "INSERT OR REPLACE INTO trappings_catalog (name, category, price, encumbrance, availability, carries, description) VALUES (?, ?, ?, ?, ?, ?, ?);",
-                (name, cat, price, enc, avail, carries, desc)
-            )
 
 
 def get_trappings_catalog() -> list[dict]:
-    conn = get_connection()
-    try:
-        cur = conn.execute("SELECT name, category, price, encumbrance, availability, carries, description, is_worn FROM trappings_catalog ORDER BY name ASC")
-        res = []
-        for row in cur:
-            cat = row[1]
-            is_worn = row[7] if row[7] is not None else (1 if cat in ("Clothing and Accessories", "Armour") else 0)
-            res.append({
-                "name": row[0],
-                "category": cat,
-                "price": row[2],
-                "encumbrance": row[3],
-                "availability": row[4],
-                "carries": row[5],
-                "description": row[6],
-                "is_worn": is_worn
-            })
-        return res
-    except Exception:
-        cur = conn.execute("SELECT name, category, price, encumbrance, availability, carries, description FROM trappings_catalog ORDER BY name ASC")
-        res = []
-        for row in cur:
-            cat = row[1]
-            res.append({
-                "name": row[0],
-                "category": cat,
-                "price": row[2],
-                "encumbrance": row[3],
-                "availability": row[4],
-                "carries": row[5],
-                "description": row[6],
-                "is_worn": 1 if cat in ("Clothing and Accessories", "Armour") else 0
-            })
-        return res
+    with connection() as conn:
+        try:
+            cur = conn.execute("SELECT name, category, price, encumbrance, availability, carries, description, is_worn FROM trappings_catalog ORDER BY name ASC")
+            res = []
+            for row in cur:
+                cat = row[1]
+                is_worn = row[7] if row[7] is not None else (1 if cat in ("Clothing and Accessories", "Armour") else 0)
+                res.append({
+                    "name": row[0],
+                    "category": cat,
+                    "price": row[2],
+                    "encumbrance": row[3],
+                    "availability": row[4],
+                    "carries": row[5],
+                    "description": row[6],
+                    "is_worn": is_worn
+                })
+            return res
+        except Exception:
+            cur = conn.execute("SELECT name, category, price, encumbrance, availability, carries, description FROM trappings_catalog ORDER BY name ASC")
+            res = []
+            for row in cur:
+                cat = row[1]
+                res.append({
+                    "name": row[0],
+                    "category": cat,
+                    "price": row[2],
+                    "encumbrance": row[3],
+                    "availability": row[4],
+                    "carries": row[5],
+                    "description": row[6],
+                    "is_worn": 1 if cat in ("Clothing and Accessories", "Armour") else 0
+                })
+            return res
+
 
 def get_weapons_catalog() -> list[dict]:
-    conn = get_connection()
-    cur = conn.execute("SELECT name, group_name, price, encumbrance, availability, reach_range, damage, qualities FROM weapons_catalog ORDER BY name ASC")
-    res = []
-    for row in cur:
-        res.append({
-            "name": row[0],
-            "group_name": row[1],
-            "price": row[2],
-            "encumbrance": row[3],
-            "availability": row[4],
-            "reach_range": row[5],
-            "damage": row[6],
-            "qualities": row[7],
-            "is_worn": 0
-        })
-    return res
+    with connection() as conn:
+        cur = conn.execute("SELECT name, group_name, price, encumbrance, availability, reach_range, damage, qualities FROM weapons_catalog ORDER BY name ASC")
+        return [
+            {
+                "name": row[0],
+                "group_name": row[1],
+                "price": row[2],
+                "encumbrance": row[3],
+                "availability": row[4],
+                "reach_range": row[5],
+                "damage": row[6],
+                "qualities": row[7],
+                "is_worn": 0
+            }
+            for row in cur
+        ]
+
 
 def get_armour_catalog() -> list[dict]:
-    conn = get_connection()
-    cur = conn.execute("SELECT name, category, price, encumbrance, availability, penalty, locations, ap, qualities FROM armour_catalog ORDER BY name ASC")
-    res = []
-    for row in cur:
-        res.append({
-            "name": row[0],
-            "category": row[1],
-            "price": row[2],
-            "encumbrance": row[3],
-            "availability": row[4],
-            "penalty": row[5],
-            "locations": row[6],
-            "ap": row[7],
-            "qualities": row[8],
-            "is_worn": 1
-        })
-    return res
+    with connection() as conn:
+        cur = conn.execute("SELECT name, category, price, encumbrance, availability, penalty, locations, ap, qualities FROM armour_catalog ORDER BY name ASC")
+        return [
+            {
+                "name": row[0],
+                "category": row[1],
+                "price": row[2],
+                "encumbrance": row[3],
+                "availability": row[4],
+                "penalty": row[5],
+                "locations": row[6],
+                "ap": row[7],
+                "qualities": row[8],
+                "is_worn": 1
+            }
+            for row in cur
+        ]
+
 
 def seed_weapons_catalog() -> None:
-    conn = get_connection()
     items = [
         ("Hand Weapon", "Basic", "1GC", "1", "Common", "Average", "+SB+4", "–"),
         ("Improvised Weapon", "Basic", "N/A", "Varies", "N/A", "Varies", "+SB+1", "Undamaging"),
@@ -1794,41 +1474,15 @@ def seed_weapons_catalog() -> None:
         ("Lead Bullet (12)", "Sling", "4d", "0", "Common", "–10", "+1", "Pummel"),
         ("Stone Bullet (12)", "Sling", "2d", "0", "Common", "As weapon", "–", "Pummel"),
     ]
-    with conn:
+    with connection() as conn, conn:
         for name, group_name, price, enc, avail, reach_range, damage, qualities in items:
             conn.execute(
                 "INSERT OR REPLACE INTO weapons_catalog (name, group_name, price, encumbrance, availability, reach_range, damage, qualities) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
                 (name, group_name, price, enc, avail, reach_range, damage, qualities)
             )
-def seed_armour_catalog() -> None:
-    conn = get_connection()
-    items = [
-        ("Leather Jack", "Soft Leather*", "12/–", 1, "Common", "–", "Arms, Body", 1, "–"),
-        ("Leather Jerkin", "Soft Leather*", "10/–", 1, "Common", "–", "Body", 1, "–"),
-        ("Leather Leggings", "Soft Leather*", "14/–", 1, "Common", "–", "Legs", 1, "–"),
-        ("Leather Skullcap", "Soft Leather*", "8/–", 0, "Common", "–", "Head", 1, "–"),
-        ("Breastplate", "Boiled Leather", "18/–", 2, "Scarce", "–", "Body", 2, "Weakpoints"),
-        ("Mail Chausses", "Mail**", "2GC", 3, "Scarce", "–", "Legs", 2, "Flexible"),
-        ("Mail Coat", "Mail**", "3GC", 3, "Common", "–", "Arms, Body", 2, "Flexible"),
-        ("Mail Coif", "Mail**", "1GC", 2, "Scarce", "–10% Perception", "Head", 2, "Flexible, Partial"),
-        ("Mail Shirt", "Mail**", "2GC", 2, "Scarce", "–", "Body", 2, "Flexible"),
-        ("Breastplate", "Plate**", "10GC", 3, "Scarce", "–", "Body", 2, "Impenetrable, Weakpoints"),
-        ("Open Helm", "Plate**", "2GC", 1, "Common", "–10% Perception", "Head", 2, "Partial"),
-        ("Bracers", "Plate**", "8GC", 3, "Rare", "–", "Arms", 2, "Impenetrable, Weakpoints"),
-        ("Plate Leggings", "Plate**", "10GC", 3, "Rare", "–10 Stealth", "Legs", 2, "Impenetrable, Weakpoints"),
-        ("Helm", "Plate**", "3GC", 2, "Rare", "–20% Perception", "Head", 2, "Impenetrable, Weakpoints"),
-        ("Light Armour", "Leather", "2GC", 1, "Common", "–", "All", 1, "Flexible"),
-        ("Medium Armour", "Leather", "5GC", 5, "Scarce", "–10% Perception –10 Stealth", "All", 2, "Flexible"),
-        ("Heavy Armour", "Leather", "30GC", 6, "Rare", "–20% Perception –20 Stealth", "All", 3, "Impenetrable, Weakpoints"),
-    ]
-    with conn:
-        for name, category, price, enc, avail, penalty, locs, ap, qual in items:
-            conn.execute(
-                "INSERT OR REPLACE INTO armour_catalog (name, category, price, encumbrance, availability, penalty, locations, ap, qualities) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                (name, category, price, enc, avail, penalty, locs, ap, qual)
-            )
+
+
 def seed_hirelings_catalog() -> None:
-    conn = get_connection()
     items = [
         ("Local Scout", "5d", "15d", "10/–", "Works independently without Leadership Tests"),
         ("Seasoned Mercenary", "3/–", "9/–", "3GC 12/–", "Demands a share of loot in lieu of danger pay"),
@@ -1837,14 +1491,9 @@ def seed_hirelings_catalog() -> None:
         ("Scribe", "2/–", "6/–", "2GC 8/–", "Also translates 1-2 other common languages"),
         ("Doktor", "5/–", "15/–", "5GC", "A single visit costs 4–6 shillings for medical attention"),
     ]
-    with conn:
+    with connection() as conn, conn:
         for name, quick, daily, weekly, notes in items:
             conn.execute(
                 "INSERT OR REPLACE INTO hirelings_catalog (name, quick_job_cost, daily_cost, weekly_cost, notes) VALUES (?, ?, ?, ?, ?);",
                 (name, quick, daily, weekly, notes)
             )
-
-
-# Initialize and run migration on module import
-init_db()
-migrate_json_files()

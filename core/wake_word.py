@@ -33,6 +33,9 @@ THRESHOLD = WAKE_WORD_THRESHOLD
 # sequential in practice, but the lock guards the lazy init against a rare race.
 _model = None
 _model_lock = threading.Lock()
+# Serializes ONNX Runtime predict()/reset() on the shared openWakeWord Model so a
+# winding-down barge-in listener and a starting idle listener never invoke it concurrently.
+_oww_infer_lock = threading.Lock()
 
 
 # Final ~1.04 s (13 x 80 ms chunks) of the most recent clean idle wake trigger,
@@ -236,6 +239,8 @@ class _NamedSourceCapture:
                     self._proc.stdout.close()
             except Exception:
                 pass
+        if self._reader is not None and self._reader.is_alive():
+            self._reader.join(timeout=1.0)
         return False
 
     def alive(self) -> bool:
@@ -295,7 +300,8 @@ def wait_for_wake_word(on_detected=None, cancel=None, threshold=None) -> bool:
     global _ww_consecutive_failures
 
     oww = _get_model()
-    oww.reset()  # clear prediction buffer from any previous session before reuse
+    with _oww_infer_lock:
+        oww.reset()  # clear prediction buffer from any previous session before reuse
     _recent: deque = deque(maxlen=_CAPTURE_CHUNKS)
 
     mode = "idle" if threshold is None else "barge-in"
@@ -321,7 +327,8 @@ def wait_for_wake_word(on_detected=None, cancel=None, threshold=None) -> bool:
                 watchdog.beat()  # audio is arriving: the mic stream is alive
                 _recent.append(audio)
                 rms = float(np.sqrt(np.mean(audio.astype(np.float32) ** 2)))
-                predictions = oww.predict(audio)
+                with _oww_infer_lock:
+                    predictions = oww.predict(audio)
                 score = max(predictions.values()) if predictions else 0.0
                 from core import config as _cfg
                 # re-read per chunk so a live config edit takes effect without a restart
@@ -337,7 +344,8 @@ def wait_for_wake_word(on_detected=None, cancel=None, threshold=None) -> bool:
                     if getattr(_cfg, "WAKE_CAPTURE", False):
                         _save_trigger_clip(_recent, score, mode, fired=True)
 
-                    oww.reset()
+                    with _oww_infer_lock:
+                        oww.reset()
                     if on_detected:
                         on_detected()
                     return True

@@ -769,3 +769,170 @@ _IDLE_RE = re.compile(
 
 def idle_observation(text: str, ctx: Context) -> Intent | None:
     return Intent("idle_observation") if _IDLE_RE.fullmatch(normalize(text)) else None
+
+
+# ── High-frequency zero-LLM shortcuts ────────────────────────────────────────
+
+_TIME_RE = re.compile(
+    r"what(?:'?s| is) (?:current )?time(?: right)?|"
+    r"what time is it(?: right)?|"
+    r"current time|tell me time|do you have time|what time do you have"
+)
+_DATE_RE = re.compile(
+    r"what(?:'?s| is) (?:today'?s |current )?date|"
+    r"what date is (?:it|today)|"
+    r"what day(?: of week)? is (?:it|today)|"
+    r"today'?s date|current date|tell me(?: today'?s)? date"
+)
+_DATETIME_RE = re.compile(
+    r"(?:what(?:'?s| is) )?(?:current )?(?:date and time|time and date)(?: is it)?|"
+    r"what day and time is it"
+)
+
+
+def time_date(text: str, ctx: Context) -> Intent | None:
+    """Answer simple local clock / calendar queries without an LLM round-trip."""
+    t = normalize(text)
+    if not t:
+        return None
+    if _DATETIME_RE.fullmatch(t):
+        return Intent("time_date", {"kind": "both"})
+    if _TIME_RE.fullmatch(t):
+        return Intent("time_date", {"kind": "time"})
+    if _DATE_RE.fullmatch(t):
+        return Intent("time_date", {"kind": "date"})
+    return None
+
+
+_DISMISS_ALERTS_RE = re.compile(
+    r"(?:acknowledge|dismiss|clear|silence|cancel|stop|turn off)"
+    r"(?: all| my| your| repeating| pending| active)?"
+    r" (?:alerts?|reminders?|notices?|notifications?|alarms?|printer alerts?|printer notifications?)"
+    r"|stop reminding me"
+)
+
+
+def dismiss_alerts(text: str, ctx: Context) -> Intent | None:
+    """Acknowledge/silence repeating reminders, held notices, and printer alerts."""
+    t = normalize(text)
+    if _DISMISS_ALERTS_RE.fullmatch(t):
+        return Intent("dismiss_alerts")
+    return None
+
+
+_CANDLES_ON_RE = re.compile(
+    r"(?:turn|switch) on (?:your )?candles?|"
+    r"(?:turn|switch) (?:your )?candles? on|"
+    r"light(?: up)? (?:your )?candles?|"
+    r"candles? on"
+)
+_CANDLES_OFF_RE = re.compile(
+    r"(?:turn|switch) off (?:your )?candles?|"
+    r"(?:turn|switch) (?:your )?candles? off|"
+    r"(?:snuff|extinguish|blow out|put out) (?:your )?candles?|"
+    r"candles? off"
+)
+
+
+def candles_control(text: str, ctx: Context) -> Intent | None:
+    """Toggle the skull's physical votive candles without an LLM call."""
+    if "candle" not in text:
+        return None
+    t = normalize(text)
+    if _CANDLES_ON_RE.fullmatch(t):
+        return Intent("candles", {"enabled": True})
+    if _CANDLES_OFF_RE.fullmatch(t):
+        return Intent("candles", {"enabled": False})
+    return None
+
+
+_DISTANCE_RE = re.compile(
+    r"how (?:far|close)(?: away)? am i(?: from you)?|"
+    r"(?:check|read|what(?:'?s| is)|give me) (?:your )?(?:rangefinder|proximity)(?: reading| distance| sensor| status)?|"
+    r"(?:your )?(?:rangefinder|proximity) (?:reading|distance|status)|"
+    r"distance reading"
+)
+
+
+def distance(text: str, ctx: Context) -> Intent | None:
+    """Read the VL53L1X rangefinder directly without an LLM call."""
+    t = normalize(text)
+    if _DISTANCE_RE.fullmatch(t):
+        return Intent("distance")
+    return None
+
+
+_PRINTER_STATUS_RE = re.compile(
+    r"(?:check|what(?:'?s| is)|give me) (?:my |your )?(?:3d )?(?:printer|bambu|fabricator|print)(?: status| progress| job)?|"
+    r"(?:my |your )?(?:3d )?(?:printer|bambu|fabricator|print) (?:status|progress)|"
+    r"how(?:'?s| is) (?:my |our )?(?:3d )?(?:print|printer)(?: going| doing)?|"
+    r"how (?:much time(?: is)?|long)(?: is)? (?:left on|until) (?:my )?print(?: is done)?|"
+    r"is (?:my )?print (?:done|finished|ready)|"
+    r"what(?:'?s| is) (?:my )?(?:3d )?printer doing"
+)
+
+
+def printer_status(text: str, ctx: Context) -> Intent | None:
+    """Report Bambu 3D printer progress directly without an LLM call."""
+    t = normalize(text)
+    if _PRINTER_STATUS_RE.fullmatch(t):
+        return Intent("printer_status")
+    return None
+
+
+_TIMER_COMPLEX = re.compile(r"\b(?:every|daily|weekly|tomorrow|tonight|at\s+\d|am|pm|o'?clock)\b")
+_TIMER_HALF_HOUR = re.compile(
+    r"^(?:(?:hey|ok|okay|please|omega\s*(?:7|seven|8|eight)|servitor|jax|can you|could you|would you)\s+)*"
+    r"(?:(?:set|start)\s+(?:a\s+)?timer\s+for|remind\s+me\s+in)\s+half\s+an?\s+hour"
+    r"(?:\s+(?:to|about|for)\s+(?P<msg>.+?))?[.!?]*$"
+)
+_TIMER_FORM_A = re.compile(
+    r"^(?:(?:hey|ok|okay|please|omega\s*(?:7|seven|8|eight)|servitor|jax|can you|could you|would you)\s+)*"
+    r"(?:set|start)?\s*(?:a\s+|an\s+)?timer\s+for\s+"
+    r"(?P<qty>\d+(?:\.\d+)?|an?)\s*(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?)"
+    r"(?:\s+(?:to|for|about|called|named)\s+(?P<msg>.+?))?[.!?]*$"
+)
+_TIMER_FORM_B = re.compile(
+    r"^(?:(?:hey|ok|okay|please|omega\s*(?:7|seven|8|eight)|servitor|jax|can you|could you|would you)\s+)*"
+    r"(?:set|start)\s+(?:a\s+|an\s+)?(?P<qty>\d+(?:\.\d+)?)\s*[-]?\s*"
+    r"(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?)\s+timer"
+    r"(?:\s+(?:to|for|about|called|named)\s+(?P<msg>.+?))?[.!?]*$"
+)
+_TIMER_REMIND = re.compile(
+    r"^(?:(?:hey|ok|okay|please|omega\s*(?:7|seven|8|eight)|servitor|jax|can you|could you|would you)\s+)*"
+    r"remind\s+me\s+in\s+(?P<qty>\d+(?:\.\d+)?|an?)\s*(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?)"
+    r"(?:\s+(?:to|about|that)\s+(?P<msg>.+?))?[.!?]*$"
+)
+_UNIT_SECS = {
+    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+    "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+    "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+}
+
+
+def quick_timer(text: str, ctx: Context) -> Intent | None:
+    """Match unambiguous relative timers ('set a timer for 5 minutes', 'remind me in 10 minutes to ...')."""
+    if not ("timer" in text or "remind me" in text):
+        return None
+    if _TIMER_COMPLEX.search(text):
+        return None
+    cleaned = " ".join(re.sub(r"[,]", " ", digitize(text)).split())
+    m_half = _TIMER_HALF_HOUR.match(cleaned)
+    if m_half:
+        msg = (m_half.group("msg") or "").strip(" .!?") or "Your 30 minute timer is up."
+        return Intent("quick_timer", {"delay_seconds": 1800, "message": msg})
+    for pat in (_TIMER_FORM_A, _TIMER_FORM_B, _TIMER_REMIND):
+        m = pat.match(cleaned)
+        if not m:
+            continue
+        raw_qty = m.group("qty")
+        qty = 1.0 if raw_qty in ("a", "an") else float(raw_qty)
+        unit_mult = _UNIT_SECS.get(m.group("unit").lower(), 0)
+        delay = int(round(qty * unit_mult))
+        if delay < 1 or delay > 86400:
+            return None
+        msg = (m.group("msg") or "").strip(" .!?")
+        if not msg:
+            msg = "Your timer is up."
+        return Intent("quick_timer", {"delay_seconds": delay, "message": msg})
+    return None

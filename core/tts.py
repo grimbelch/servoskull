@@ -1,3 +1,4 @@
+from collections.abc import Iterable, Iterator
 import io
 import re
 import sys
@@ -116,6 +117,45 @@ def _voice_settings():
         return settings
 
 
+def _yield_even_pcm(chunks: Iterable[bytes], sample_rate: int) -> Iterator[tuple[int, bytes]]:
+    """Yield 2-byte-aligned mono int16 PCM chunks from an arbitrary byte stream."""
+    carry = b""
+    for raw in chunks:
+        if not raw:
+            continue
+        buf = carry + bytes(raw)
+        if len(buf) < 2:
+            carry = buf
+            continue
+        if len(buf) & 1:
+            carry = buf[-1:]
+            buf = buf[:-1]
+        else:
+            carry = b""
+        if buf:
+            yield (sample_rate, buf)
+
+
+def _stream_elevenlabs(text: str) -> Iterator[tuple[int, bytes]]:
+    clean = _preprocess_text(text, keep_audio_tags=audio_tags_supported())
+    if not clean:
+        return
+    client = _elevenlabs_client()
+    voice_id = config.ELEVENLABS_VOICE_ID if config.ELEVENLABS_VOICE_ID else "21m00Tcm4TlvDq8ikWAM"
+    settings = _voice_settings()
+    kwargs = {
+        "voice_id": voice_id,
+        "text": clean,
+        "model_id": config.ELEVENLABS_MODEL,
+        "output_format": "pcm_16000",
+    }
+    if settings is not None:
+        kwargs["voice_settings"] = settings
+    tts_api = client.text_to_speech
+    fn = getattr(tts_api, "stream", None) or tts_api.convert
+    yield from _yield_even_pcm(fn(**kwargs), 16000)
+
+
 def _synthesize_elevenlabs(text: str) -> bytes:
     text = _preprocess_text(text, keep_audio_tags=audio_tags_supported())
     client = _elevenlabs_client()
@@ -143,6 +183,51 @@ def _get_piper_voice():
         from piper.voice import PiperVoice
         _piper_voice = PiperVoice.load(config.PIPER_MODEL_PATH)
     return _piper_voice
+
+
+def preload_piper() -> bool:
+    """Warm up the local Piper ONNX voice under _piper_lock (safe from background boot thread)."""
+    try:
+        with _piper_lock:
+            _get_piper_voice()
+        print("[tts] Local Piper voice preloaded.")
+        return True
+    except Exception as e:
+        print(f"[tts] Piper preload skipped ({e}).")
+        return False
+
+
+def _stream_piper(text: str) -> Iterator[tuple[int, bytes]]:
+    clean = _preprocess_text(text)
+    if not clean:
+        return
+    with _piper_lock:
+        voice = _get_piper_voice()
+        if hasattr(voice, "synthesize"):
+            for chunk in voice.synthesize(clean):
+                if hasattr(chunk, "audio_int16_bytes"):
+                    pcm = chunk.audio_int16_bytes
+                    sr = int(getattr(chunk, "sample_rate", 22050))
+                    if pcm:
+                        yield (sr, pcm)
+                elif isinstance(chunk, (bytes, bytearray)) and len(chunk) >= 2:
+                    sr = int(getattr(getattr(voice, "config", None), "sample_rate", 22050))
+                    yield (sr, bytes(chunk[: len(chunk) & ~1]))
+            return
+        if hasattr(voice, "synthesize_stream_raw"):
+            sr = int(getattr(getattr(voice, "config", None), "sample_rate", 22050))
+            yield from _yield_even_pcm(voice.synthesize_stream_raw(clean), sr)
+            return
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            voice.synthesize_wav(clean, wf)
+        buf.seek(0)
+        with wave.open(buf, "rb") as rf:
+            sr = rf.getframerate()
+            pcm = rf.readframes(rf.getnframes())
+        if pcm:
+            yield (sr, pcm)
+
 
 def _synthesize_piper(text: str) -> bytes:
     import wave as _wave
@@ -176,6 +261,35 @@ _elevenlabs_retry_at = 0.0
 def _is_quota_error(e: Exception) -> bool:
     msg = str(e).lower()
     return any(s in msg for s in ("quota", "payment", "unauthorized", "401", "402"))
+
+
+def synthesize_stream(text: str) -> Iterator[tuple[int, bytes]]:
+    """Stream `(sample_rate, pcm_int16_bytes)` chunks live from the configured TTS backend.
+
+    When ElevenLabs fails before producing audio (quota exhausted, network drop, 5xx),
+    falls back immediately to local Piper streaming so speech starts without going silent.
+    """
+    global _elevenlabs_exhausted, _elevenlabs_retry_at
+    if (config.TTS_BACKEND.lower() == "elevenlabs" and not _elevenlabs_exhausted
+            and time.monotonic() >= _elevenlabs_retry_at):
+        yielded_any = False
+        try:
+            for item in _stream_elevenlabs(text):
+                yielded_any = True
+                yield item
+            return
+        except Exception as e:
+            if _is_quota_error(e):
+                print("[tts] ElevenLabs quota exhausted — falling back to local "
+                      "Piper voice for the rest of this session.")
+                _elevenlabs_exhausted = True
+            else:
+                _elevenlabs_retry_at = time.monotonic() + ELEVENLABS_COOLDOWN
+                print(f"[tts] ElevenLabs stream error ({e}) — using the local Piper voice for the "
+                      f"next {ELEVENLABS_COOLDOWN:.0f}s.")
+            if yielded_any:
+                return
+    yield from _stream_piper(text)
 
 
 def synthesize(text: str) -> bytes:

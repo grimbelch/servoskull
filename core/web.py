@@ -25,6 +25,12 @@ _log_lock = threading.RLock()
 
 _vox_buffer = collections.deque(maxlen=100)
 _vox_lock = threading.RLock()
+_vox_dirty = False
+_vox_flusher_started = False
+_vox_flush_stop = threading.Event()
+_VOX_FLUSH_INTERVAL = 5.0
+_active_server: ThreadingHTTPServer | None = None
+_server_lock = threading.Lock()
 
 _latest_audio_bytes: bytes | None = None
 _latest_audio_id: int = 0
@@ -663,7 +669,39 @@ def get_web_audio_clip(clip_id):
         return _audio_history.get(clip_id)
 
 
+def flush_vox_logs() -> None:
+    """Persist dirty vox log entries to SQLite (safe to call from background flusher or shutdown)."""
+    global _vox_dirty
+    with _vox_lock:
+        if not _vox_dirty:
+            return
+        snapshot = list(_vox_buffer)
+        _vox_dirty = False
+    try:
+        from core import db
+        db.kv_set("telemetry_vox", snapshot)
+    except Exception:
+        with _vox_lock:
+            _vox_dirty = True
+
+
+def _vox_flush_loop() -> None:
+    while not _vox_flush_stop.wait(timeout=_VOX_FLUSH_INTERVAL):
+        flush_vox_logs()
+    flush_vox_logs()
+
+
+def _ensure_vox_flusher_locked() -> None:
+    global _vox_flusher_started
+    if _vox_flusher_started:
+        return
+    _vox_flusher_started = True
+    _vox_flush_stop.clear()
+    threading.Thread(target=_vox_flush_loop, daemon=True, name="web-vox-flush").start()
+
+
 def log_vox(speaker: str, text: str, timestamp: str | None = None) -> None:
+    global _vox_dirty
     if not text or not text.strip():
         return
     if not timestamp:
@@ -677,21 +715,20 @@ def log_vox(speaker: str, text: str, timestamp: str | None = None) -> None:
         if _vox_buffer and _vox_buffer[-1]["text"] == entry["text"] and _vox_buffer[-1]["speaker"] == entry["speaker"]:
             return
         _vox_buffer.append(entry)
-    try:
-        from core import db
-        db.kv_set("telemetry_vox", list(_vox_buffer))
-    except Exception:
-        pass
+        _vox_dirty = True
+        _ensure_vox_flusher_locked()
 
 
 _vox_history_loaded = False
 
 
 def clear_vox_logs() -> None:
-    global _vox_history_loaded
+    global _vox_history_loaded, _vox_dirty
     with _vox_lock:
         _vox_buffer.clear()
         _vox_history_loaded = True
+        _vox_dirty = True
+        _ensure_vox_flusher_locked()
 
 
 def load_vox_history_from_brain() -> None:
@@ -1655,7 +1692,7 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             last_seq = -1
             last_sent_at = 0.0
-            while not getattr(self.server, "_pool_closed", False):
+            while not getattr(self.server, "_pool_closed", False) and not display._stop.is_set():
                 seq, img_bytes = display.wait_for_ocular_frame(last_seq, timeout=1.0)
                 now = time.monotonic()
                 if img_bytes and (seq != last_seq or (now - last_sent_at) >= 1.0):
@@ -2818,23 +2855,52 @@ def _run_server(port: int) -> None:
                 pass
 
         server = ThreadingHTTPServer(("0.0.0.0", port), WebRequestHandler)
+        try:
+            if use_https:
+                if not (os.path.exists(cert_file) and os.path.exists(key_file)):
+                    raise RuntimeError("WEB_SERVER_HTTPS=True but TLS cert/key missing; refusing to downgrade to HTTP.")
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                context.load_cert_chain(certfile=cert_file, keyfile=key_file)
+                server.ssl_context = context  # handshakes happen per connection, off the accept loop
+                global _https_enabled
+                _https_enabled = True
+                print(f"[web] Servoskull Web Remote Server running SECURELY on HTTPS port {port}")
+            else:
+                print(f"[web] Servoskull Web Remote Server running on HTTP port {port} (WEB_SERVER_HTTPS=false)")
+        except Exception:
+            server.server_close()
+            raise
 
-        if use_https:
-            if not (os.path.exists(cert_file) and os.path.exists(key_file)):
-                raise RuntimeError("WEB_SERVER_HTTPS=True but TLS cert/key missing; refusing to downgrade to HTTP.")
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.minimum_version = ssl.TLSVersion.TLSv1_2
-            context.load_cert_chain(certfile=cert_file, keyfile=key_file)
-            server.ssl_context = context  # handshakes happen per connection, off the accept loop
-            global _https_enabled
-            _https_enabled = True
-            print(f"[web] Servoskull Web Remote Server running SECURELY on HTTPS port {port}")
-        else:
-            print(f"[web] Servoskull Web Remote Server running on HTTP port {port} (WEB_SERVER_HTTPS=false)")
-
-        server.serve_forever()
+        with _server_lock:
+            global _active_server
+            _active_server = server
+        try:
+            server.serve_forever()
+        finally:
+            with _server_lock:
+                if _active_server is server:
+                    _active_server = None
+            server.server_close()
     except Exception as e:
         print(f"[web] Server failed to start: {e}")
+
+
+def stop() -> None:
+    """Gracefully stop the HTTP server and flush any buffered vox logs."""
+    _vox_flush_stop.set()
+    flush_vox_logs()
+    with _server_lock:
+        srv = _active_server
+    if srv is not None:
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+        try:
+            srv.server_close()
+        except Exception:
+            pass
 
 def start() -> None:
     """Start the HTTP server on a background thread."""

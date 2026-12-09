@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import os
 import time
 import signal
@@ -29,10 +30,72 @@ from core import spotify_ctrl, cast_audio, camera, quiet, display, temperature, 
 from core import eye_watch, notices
 
 
-def shutdown(sig=None, frame=None):
-    _shutdown_requested = True
+class _AnyEvent:
+    """Composite cancel/stop object implementing `.is_set()` and `.wait()` across multiple Events."""
+
+    def __init__(self, *events: threading.Event):
+        self._events = events
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self._events)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if not self._events:
+            return False
+        if timeout is None:
+            while not self.is_set():
+                self._events[0].wait(0.05)
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self.is_set():
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return self.is_set()
+            self._events[0].wait(min(rem, 0.05))
+        return True
+
+
+_shutdown_event = threading.Event()
+_shutdown_signals = 0
+
+
+def is_shutting_down() -> bool:
+    return _shutdown_event.is_set()
+
+
+def request_shutdown(sig=None, frame=None) -> None:
+    """Signal handler: request cooperative main-thread shutdown without lock/I/O hazards.
+
+    A second SIGINT/SIGTERM forces immediate exit if a native call is wedged.
+    """
+    global _shutdown_signals
+    _shutdown_signals += 1
+    _shutdown_event.set()
+    if sig is not None and _shutdown_signals >= 2:
+        os._exit(128 + int(sig))
+
+
+def shutdown(sig=None, frame=None, *, exit_process: bool = False):
+    """Gracefully clean up subsystems on the main thread (checkpointing SQLite WAL).
+
+    Pass `exit_process=True` when leaving `main()` so Python does not hang at
+    interpreter teardown waiting on daemon threads in PortAudio/onnxruntime or
+    background executor tasks (e.g. a voice-cache rebuild or self-update restart).
+    """
+    _shutdown_event.set()
     farewell = config.PERSONALITY.get("shutdown_message", "Powering down.")
     print(f"\n[skull] {farewell}")
+    try:
+        stop_setup_repeater()
+    except Exception:
+        pass
+    try:
+        from core import web
+        web.stop()
+    except Exception:
+        pass
     try:
         _background_executor.shutdown(wait=False)
     except Exception:
@@ -48,16 +111,46 @@ def shutdown(sig=None, frame=None):
         _bt_agent.stop(wait=True)  # saves the game and closes the emulator cleanly
     except Exception:
         pass
-    display.cleanup()
-    eyes.cleanup()
-    candles.cleanup()
-    audio.cleanup()
-    os._exit(0)
+    for mod in (camera, temperature, eye_watch):
+        stop_fn = getattr(mod, "stop", None)
+        if callable(stop_fn):
+            try:
+                stop_fn()
+            except Exception:
+                pass
+    try:
+        from core import proximity
+        if callable(getattr(proximity, "stop", None)):
+            proximity.stop()
+    except Exception:
+        pass
+    try:
+        from core import speaker_id
+        speaker_id.flush_continuity(timeout=2.0)
+    except Exception:
+        pass
+    for fn in (display.cleanup, eyes.cleanup, candles.cleanup, audio.cleanup):
+        try:
+            fn()
+        except Exception:
+            pass
+    try:
+        db.checkpoint("TRUNCATE")
+        db.close_thread_conn()
+    except Exception:
+        pass
+    if exit_process:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(0)
 
 
 if threading.current_thread() == threading.main_thread():
-    signal.signal(signal.SIGINT, shutdown)
-    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+    signal.signal(signal.SIGTERM, request_shutdown)
 
 
 
@@ -130,7 +223,6 @@ def _barge_phrases() -> list[str]:
 # speaker_id is happy to use as background); "rebuild your sounds" or
 # RESET_VOICE_CACHE=true clears the directory outright.
 import hashlib
-import pathlib
 
 _persona_key = config.get_personality_key() if hasattr(config, "get_personality_key") else config.SKULL_NAME.lower().replace("-", "")
 _VOICE_CACHE_DIR = pathlib.Path(f"models/phrase_cache/{_persona_key}")
@@ -781,8 +873,10 @@ def _speak_clips(clips, on_wake, suppress_barge_in=None) -> bool:
         _cancel_listener = threading.Event()
 
         def _interrupt_listener():
-            if wake_word.wait_for_wake_word(cancel=_cancel_listener,
-                                            threshold=config.WAKE_WORD_THRESHOLD_BARGE_IN):
+            if wake_word.wait_for_wake_word(
+                cancel=_AnyEvent(_cancel_listener, _shutdown_event),
+                threshold=config.WAKE_WORD_THRESHOLD_BARGE_IN,
+            ):
                 # The barge-in listener hears the raw mic, so the echo canceller is
                 # not there to keep the skull from rousing itself. It is told never
                 # to say the wake word and the model scores its voice at 0.02, but if
@@ -819,7 +913,7 @@ def _speak_clips(clips, on_wake, suppress_barge_in=None) -> bool:
         played = False
         try:
             for wav_bytes in itertools.chain((first_clip,), clip_source):
-                if wav_bytes is None or _interrupted.is_set():
+                if wav_bytes is None or _interrupted.is_set() or _shutdown_event.is_set():
                     break
                 if int_thread is None:
                     # Listen from the first clip on (not while a reply is still being
@@ -845,7 +939,7 @@ def _speak_clips(clips, on_wake, suppress_barge_in=None) -> bool:
                         audio.play_wav_bytes(
                             wav_bytes,
                             amplitude_cb=receive_amp,
-                            stop_event=_stop_play,
+                            stop_event=_AnyEvent(_stop_play, _shutdown_event),
                             output_device=config.VOICE_OUTPUT_DEVICE,
                         )
                     finally:
@@ -879,27 +973,148 @@ def _speak_interruptible(wav_bytes: bytes, on_wake, suppress_barge_in=None) -> b
     return _speak_clips([wav_bytes], on_wake, suppress_barge_in=suppress_barge_in)
 
 
-class _ReplyStreamer:
-    """Speaks a reply sentence by sentence while the model is still writing it.
+def _speak_pcm_stream(pcm_chunks, on_wake, suppress_barge_in=None, on_first_chunk=None) -> bool:
+    """Play a live stream of `(sample_rate, pcm_int16_bytes)` chunks through one persistent
+    OutputStream with barge-in and synchronized eye/display amplitude tracking.
 
-    feed() takes text deltas on the model's thread and cuts them into sentences
-    (speech_stream.SentenceCutter). A synth thread turns each sentence into audio,
-    in order, while a play thread speaks the finished clips through _speak_clips
-    with barge-in — so a reply starts playing once its first sentence has been
-    synthesized rather than after the whole reply has been written and voiced.
+    Awaits the first chunk BEFORE taking `_speak_seq_lock` (exact same deadlock-free
+    discipline as `_speak_clips` so a reply that never streams never blocks a speaking tool).
+    """
+    chunk_source = iter(pcm_chunks)
+    first_chunk = None
+    for item in chunk_source:
+        if item is None:
+            return False
+        if item[1]:
+            first_chunk = item
+            break
+    if first_chunk is None:
+        return False
+
+    if on_first_chunk is not None:
+        try:
+            on_first_chunk()
+        except Exception as e:
+            print(f"[skull] on_first_chunk callback error: {e}")
+
+    with _speak_seq_lock:
+        _stop_play = threading.Event()
+        _interrupted = threading.Event()
+        _cancel_listener = threading.Event()
+
+        def _interrupt_listener():
+            if wake_word.wait_for_wake_word(
+                cancel=_AnyEvent(_cancel_listener, _shutdown_event),
+                threshold=config.WAKE_WORD_THRESHOLD_BARGE_IN,
+            ):
+                if suppress_barge_in is not None and suppress_barge_in.is_set():
+                    print("[skull] Ignoring a wake word heard while speaking the wake word.")
+                    return
+                print("[skull] Interrupted — new command incoming.")
+                _stop_play.set()
+                _interrupted.set()
+                if on_wake:
+                    on_wake()
+
+        def _drive_visuals(amp: float) -> None:
+            eyes.set_amplitude(amp)
+            display.set_amplitude(amp)
+
+        amp_ref = [None]
+        play_done = threading.Event()
+
+        def receive_amp(fn):
+            amp_ref[0] = fn
+
+        def eye_loop():
+            time.sleep(0.05)
+            while not play_done.is_set():
+                amp = amp_ref[0]() if amp_ref[0] else 0.0
+                _drive_visuals(amp)
+                time.sleep(0.025)
+
+        def _bounded_chunks():
+            yield first_chunk
+            for item in chunk_source:
+                if item is None or _interrupted.is_set() or _shutdown_event.is_set():
+                    return
+                if item[1]:
+                    yield item
+
+        int_thread = threading.Thread(target=_interrupt_listener, daemon=True)
+        int_thread.start()
+        eye_thread = threading.Thread(target=eye_loop, daemon=True)
+        eye_thread.start()
+        played = False
+        try:
+            with _speech_lock:
+                if not _interrupted.is_set() and not _shutdown_event.is_set():
+                    watchdog.beat()
+                    played = bool(
+                        audio.play_pcm_stream(
+                            _bounded_chunks(),
+                            amplitude_cb=receive_amp,
+                            stop_event=_AnyEvent(_stop_play, _shutdown_event),
+                            output_device=config.VOICE_OUTPUT_DEVICE,
+                        )
+                    )
+        finally:
+            amp_ref[0] = None
+            play_done.set()
+            eye_thread.join(timeout=1.0)
+
+        _cancel_listener.set()
+        int_thread.join(timeout=1.0)
+        if _interrupted.is_set():
+            global _barge_in_at
+            _barge_in_at = time.time()
+            return True
+        if played:
+            eyes.off()
+            display.idle()
+        return False
+
+
+_SEG_END = object()
+
+
+class _ReplyStreamer:
+    """Speaks a reply live while the model is still writing it.
+
+    feed() takes text deltas on the model's thread and cuts them into speakable
+    clauses/sentences (SentenceCutter with low-latency first-chunk splitting).
+    On local speaker playback, a synth thread streams PCM chunks via
+    `tts.synthesize_stream()` straight into a single persistent OutputStream
+    (`_speak_pcm_stream`) so audio begins on the first arriving PCM packet with
+    zero inter-sentence PortAudio open/close gaps. When casting to Google Home,
+    falls back cleanly to whole-sentence WAV clips via `_speak_clips`.
+
+    Before a mid-turn tool executes, `pause_for_tools()` drains the active speech
+    segment so `_audio_play_lock`, `_speech_lock`, and `_speak_seq_lock` are
+    completely released before tools that speak or play SFX (`register_face`,
+    `register_voice`, `play_ambient_hymn`, `sfx.play`) run.
     """
 
     def __init__(self, on_wake, on_first_clip=None):
         self._on_wake = on_wake
         self._on_first_clip = on_first_clip
-        self._cutter = speech_stream.SentenceCutter()
+        self._cutter = speech_stream.SentenceCutter(
+            min_chars=25, first_min_chars=12, first_clause_chars=45
+        )
+        self._use_pcm_stream = not cast_audio.is_configured()
         self._sentences: queue.Queue = queue.Queue()
         self._clips: queue.Queue = queue.Queue()
+        self._pcm_chunks: queue.Queue = queue.Queue(maxsize=64)
+        self._stop_synth = threading.Event()
         self._done = threading.Event()
+        self._seg_lock = threading.Lock()
+        self._seg_seq = 0
+        self._seg_events: dict[int, threading.Event] = {}
+        self._has_unflushed = False
         self._ended = False
         self._abort = False
         self.interrupted = False  # the wake word cut playback short
-        self.spoke = False        # at least one clip was played
+        self.spoke = False        # at least one chunk/clip was played
         # Set if any sentence of this reply says the wake word; see _wake_word_guard.
         self._wake_guard = threading.Event()
         threading.Thread(target=self._synth_loop, daemon=True).start()
@@ -907,21 +1122,65 @@ class _ReplyStreamer:
 
     def feed(self, delta: str) -> None:
         """Called by brain.respond() with each text delta from the model."""
-        for sentence in self._cutter.feed(delta):
+        if not delta:
+            return
+        with self._seg_lock:
+            self._has_unflushed = True
+            sentences = self._cutter.feed(delta)
+        for sentence in sentences:
             self._sentences.put(sentence)
+
+    def pause_for_tools(self, timeout: float = 30.0) -> None:
+        """Flush any text streamed before a tool call and wait until audio locks are released."""
+        with self._seg_lock:
+            if not self._has_unflushed or self._ended or self._abort or self.interrupted or self._done.is_set():
+                return
+            tail = self._cutter.flush()
+            self._cutter._emitted_any = False
+            self._has_unflushed = False
+            self._seg_seq += 1
+            seg_id = self._seg_seq
+            ev = threading.Event()
+            self._seg_events[seg_id] = ev
+        for sentence in tail:
+            self._sentences.put(sentence)
+        self._sentences.put((_SEG_END, seg_id))
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while not ev.wait(timeout=0.1):
+            watchdog.beat()
+            if self._done.is_set() or self._abort or self.interrupted or time.monotonic() >= deadline:
+                break
+
+    def _release_seg(self, seg_id: int) -> None:
+        with self._seg_lock:
+            ev = self._seg_events.pop(seg_id, None)
+        if ev is not None:
+            ev.set()
+
+    def _release_all_segs(self) -> None:
+        with self._seg_lock:
+            events = list(self._seg_events.values())
+            self._seg_events.clear()
+        for ev in events:
+            ev.set()
 
     def end_of_text(self) -> None:
         """The model has finished: speak what remains, then wrap up. Idempotent."""
-        if self._ended:
-            return
-        self._ended = True
-        for sentence in self._cutter.flush():
+        with self._seg_lock:
+            if self._ended:
+                return
+            self._ended = True
+            self._has_unflushed = False
+            tail = self._cutter.flush()
+        for sentence in tail:
             self._sentences.put(sentence)
         self._sentences.put(None)
 
     def cancel(self) -> None:
         """Drop anything not yet synthesized (the turn failed)."""
         self._abort = True
+        self._stop_synth.set()
+        self._release_all_segs()
         self.end_of_text()
 
     def wait(self, timeout: float = 600.0) -> bool:
@@ -929,41 +1188,146 @@ class _ReplyStreamer:
         self._done.wait(timeout)
         return self.interrupted
 
-    def _synth_loop(self) -> None:
-        while True:
-            sentence = self._sentences.get()
-            if sentence is None:
-                break
-            if self._abort or self.interrupted or not tts.has_speech(sentence):
-                continue
-            if wake_word.text_contains_wake_word(sentence):
-                self._wake_guard.set()
-                print("[skull] Reply says the wake word; barge-in is off for the rest of it.")
+    def _put_pcm(self, item) -> bool:
+        while not (self._abort or self.interrupted or self._stop_synth.is_set()):
             try:
-                self._clips.put(tts.synthesize(sentence))
-            except Exception as e:
-                print(f"[skull] TTS error on streamed sentence: {e}")
-        self._clips.put(None)
+                self._pcm_chunks.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
 
-    def _clip_iter(self):
-        while True:
-            wav = self._clips.get()
-            if wav is None:
+    def _put_pcm_sentinel(self, sentinel) -> None:
+        while not self._done.is_set():
+            try:
+                self._pcm_chunks.put(sentinel, timeout=0.1)
                 return
-            if not self.spoke:
-                self.spoke = True
-                eyes.on()
-                if self._on_first_clip:
-                    self._on_first_clip()
-            yield wav
+            except queue.Full:
+                if self._abort or self.interrupted or self._stop_synth.is_set():
+                    # Aborting: drop oldest unread items to make room so the reader
+                    # always receives the terminal sentinel instead of hanging forever.
+                    try:
+                        self._pcm_chunks.get_nowait()
+                    except queue.Empty:
+                        pass
+                # Normal operation: never drop audio or _SEG_END; wait for the reader to drain.
+
+    def _synth_loop(self) -> None:
+        try:
+            while True:
+                item = self._sentences.get()
+                if item is None:
+                    break
+                if isinstance(item, tuple) and len(item) == 2 and item[0] is _SEG_END:
+                    if self._use_pcm_stream:
+                        self._put_pcm_sentinel(item)
+                    else:
+                        self._clips.put(item)
+                    continue
+                sentence = item
+                if self._abort or self.interrupted or self._stop_synth.is_set() or not tts.has_speech(sentence):
+                    continue
+                if wake_word.text_contains_wake_word(sentence):
+                    self._wake_guard.set()
+                    print("[skull] Reply says the wake word; barge-in is off for the rest of it.")
+                if self._use_pcm_stream:
+                    try:
+                        with contextlib.closing(tts.synthesize_stream(sentence)) as gen:
+                            for chunk in gen:
+                                if self._abort or self.interrupted or self._stop_synth.is_set():
+                                    break
+                                if chunk and chunk[1]:
+                                    if not self._put_pcm(chunk):
+                                        break
+                    except Exception as e:
+                        print(f"[skull] TTS stream error on sentence: {e}")
+                else:
+                    try:
+                        self._clips.put(tts.synthesize(sentence))
+                    except Exception as e:
+                        print(f"[skull] TTS error on streamed sentence: {e}")
+        finally:
+            if self._use_pcm_stream:
+                self._put_pcm_sentinel(None)
+            else:
+                self._clips.put(None)
+
+    def _mark_first_spoken(self) -> None:
+        if not self.spoke:
+            self.spoke = True
+            eyes.on()
+            if self._on_first_clip:
+                self._on_first_clip()
 
     def _play_loop(self) -> None:
         try:
-            self.interrupted = _speak_clips(self._clip_iter(), self._on_wake,
-                                            suppress_barge_in=self._wake_guard)
+            eof = [False]
+            while not eof[0] and not self.interrupted and not self._abort:
+                ended_seg: list[int | None] = [None]
+                seg_closed = threading.Event()
+                if self._use_pcm_stream:
+                    def _pcm_seg_iter(closed=seg_closed, seg_out=ended_seg):
+                        while not closed.is_set():
+                            try:
+                                item = self._pcm_chunks.get(timeout=0.1)
+                            except queue.Empty:
+                                continue
+                            if item is None:
+                                eof[0] = True
+                                return
+                            if isinstance(item, tuple) and len(item) == 2 and item[0] is _SEG_END:
+                                seg_out[0] = item[1]
+                                return
+                            yield item
+
+                    try:
+                        interrupted = _speak_pcm_stream(
+                            _pcm_seg_iter(),
+                            self._on_wake,
+                            suppress_barge_in=self._wake_guard,
+                            on_first_chunk=self._mark_first_spoken,
+                        )
+                    finally:
+                        seg_closed.set()
+                else:
+                    def _clip_seg_iter(closed=seg_closed, seg_out=ended_seg):
+                        while not closed.is_set():
+                            try:
+                                item = self._clips.get(timeout=0.1)
+                            except queue.Empty:
+                                continue
+                            if item is None:
+                                eof[0] = True
+                                return
+                            if isinstance(item, tuple) and len(item) == 2 and item[0] is _SEG_END:
+                                seg_out[0] = item[1]
+                                return
+                            self._mark_first_spoken()
+                            yield item
+
+                    try:
+                        interrupted = _speak_clips(
+                            _clip_seg_iter(),
+                            self._on_wake,
+                            suppress_barge_in=self._wake_guard,
+                        )
+                    finally:
+                        seg_closed.set()
+                if ended_seg[0] is not None:
+                    self._release_seg(ended_seg[0])
+                if interrupted:
+                    self.interrupted = True
+                    break
+                # Only continue to a subsequent segment when the current segment
+                # cleanly drained on _SEG_END; any early exit ends the streamer so
+                # two readers can never compete for the same queue.
+                if ended_seg[0] is None:
+                    break
         except Exception as e:
             print(f"[skull] Streamed playback error: {e}")
         finally:
+            self._stop_synth.set()
+            self._release_all_segs()
             self._done.set()
 
 
@@ -971,7 +1335,7 @@ def _spotify_poller_loop():
     """Keep the eye's music indicator in sync with Spotify. Each check is a web API
     call, so poll quickly only while music is playing: 5 s when playing, 30 s when
     not, 5 min during sleep hours with nothing playing (was every 4 s, all night)."""
-    while True:
+    while not _shutdown_event.is_set():
         playing = False
         try:
             if spotify_ctrl.is_configured():
@@ -980,11 +1344,11 @@ def _spotify_poller_loop():
         except Exception as e:
             print(f"[main] Spotify status check failed: {e}")
         if playing:
-            time.sleep(5.0)
+            _shutdown_event.wait(5.0)
         elif quiet.is_in_sleep_hours():
-            time.sleep(300.0)
+            _shutdown_event.wait(300.0)
         else:
-            time.sleep(30.0)
+            _shutdown_event.wait(30.0)
 
 
 # Destructive / privileged actions (update, reboot, shutdown, personality switch,
@@ -1329,19 +1693,17 @@ def _take_maintenance_request() -> tuple[str, str | None] | None:
 
 
 def _split_for_pipelining(text: str, min_first: int = 25, min_total: int = 90) -> tuple[str, str]:
-    """Split a reply into (first sentence, rest) so the first can be spoken while the
-    rest is still being synthesized. Short or single-sentence replies aren't split."""
+    """Split a reply into (first sentence, rest) via SentenceCutter so abbreviations,
+    decimals, and bracketed tags are never split mid-token."""
     clean = (text or "").strip()
     if len(clean) < min_total:
         return clean, ""
-    parts = re.split(r"(?<=[.!?])\s+", clean)
+    cutter = speech_stream.SentenceCutter(min_chars=min_first)
+    parts = cutter.feed(clean) + cutter.flush()
     if len(parts) < 2:
         return clean, ""
-    first, i = parts[0], 1
-    while len(first) < min_first and i < len(parts) - 1:
-        first += " " + parts[i]
-        i += 1
-    rest = " ".join(parts[i:]).strip()
+    first = parts[0]
+    rest = " ".join(parts[1:]).strip()
     return (first, rest) if rest else (clean, "")
 
 
@@ -1423,8 +1785,9 @@ def _morning_greeting_watcher() -> None:
     last_day_str: str | None = None
     next_camera_check_at = 0.0
     blank_backoff_secs = 60.0
-    while True:
-        time.sleep(0.5)
+    while not _shutdown_event.is_set():
+        if _shutdown_event.wait(0.5):
+            break
         try:
             if not _startup_complete:
                 continue
@@ -2234,6 +2597,135 @@ def _h_idle_observation(intent, turn: _Turn) -> bool:
     return True
 
 
+def _h_time_date(intent, turn: _Turn) -> bool:
+    from datetime import datetime as _dt
+    now = _dt.now()
+    hour12 = now.hour % 12 or 12
+    ampm = "AM" if now.hour < 12 else "PM"
+    t_str = f"{hour12}:{now.minute:02d} {ampm}"
+    d_str = f"{now.strftime('%A')}, {now.strftime('%B')} {now.day}, {now.year}"
+    kind = intent.args.get("kind", "time")
+    if kind == "time":
+        reply = f"It's {t_str}!" if _is_dog() else f"Chronometer reads {t_str}."
+    elif kind == "date":
+        reply = f"Today is {d_str}!" if _is_dog() else f"Current Terran date: {d_str}."
+    else:
+        reply = f"It's {t_str} on {d_str}!" if _is_dog() else f"Chronometer reads {t_str}, {d_str}."
+    print(f"[skull] Local time_date -> {reply}")
+    _say(turn, reply)
+    return True
+
+
+def _h_dismiss_alerts(intent, turn: _Turn) -> bool:
+    is_owner = _is_owner_turn(turn)
+    if "printer" in turn.text and not is_owner:
+        return _deny_non_owner(turn, "cancel printer alerts")
+    if is_owner:
+        result = brain._execute_tool(
+            "acknowledge_reminders", {}, role=_turn_role(turn), from_web=turn.from_web
+        )
+        _stop_printer_repeats()
+    else:
+        # Non-owners may silence ringing timers/reminders without clearing owner printer notices.
+        count = reminders.acknowledge_all()
+        result = f"Silenced {count} repeating alert(s)." if count else "No repeating alerts were active."
+    print(f"[skull] Local dismiss_alerts -> {result}")
+    if _is_dog():
+        reply = "All alerts cleared! Good to go!"
+    else:
+        reply = result if result else "Alerts and notices acknowledged."
+    _say(turn, reply)
+    return True
+
+
+def _h_candles(intent, turn: _Turn) -> bool:
+    role = _turn_role(turn)
+    if role not in ("owner", "household") and not turn.from_web:
+        print(f"[skull] Refused candle toggle from speaker={turn.speaker_name!r} (role={role}).")
+        _say(turn, "Access denied. Only recognized household members or the owner may control the votive candles.")
+        return True
+    enabled = bool(intent.args.get("enabled", True))
+    if enabled:
+        candles.on()
+        reply = "Candles are on!" if _is_dog() else "Votive candles illuminated."
+    else:
+        candles.off()
+        reply = "Candles are off!" if _is_dog() else "Votive candles extinguished."
+    print(f"[skull] Local candles -> {reply}")
+    _say(turn, reply)
+    return True
+
+
+def _h_distance(intent, turn: _Turn) -> bool:
+    from core import proximity
+    summary = proximity.get_distance_summary()
+    print(f"[skull] Local distance -> {summary}")
+    _say(turn, summary)
+    return True
+
+
+def _h_printer_status(intent, turn: _Turn) -> bool:
+    monitor = bambu_ctrl.get_monitor()
+    if not monitor or not monitor.is_configured():
+        reply = "The 3D printer isn't configured yet." if _is_dog() else "No fabricator is configured on this unit."
+    else:
+        report = bambu_ctrl.get_status_report()
+        if report is None:
+            reply = "The 3D printer looks offline right now." if _is_dog() else "Fabricator telemetry is offline."
+        else:
+            state = str(report.get("gcode_state", "UNKNOWN")).upper()
+            pct = int(round(float(report.get("percent", 0) or 0)))
+            rem = int(round(float(report.get("remaining_minutes", 0) or 0)))
+            hms = report.get("hms") or []
+            if state in ("RUNNING", "PREPARE"):
+                time_part = f", about {rem} minutes remaining" if rem > 0 else ""
+                reply = (
+                    f"The print is {pct} percent done{time_part}!"
+                    if _is_dog()
+                    else f"Fabricator active: {pct} percent complete{time_part}."
+                )
+            elif state == "FINISH":
+                reply = "The print is finished!" if _is_dog() else "Fabricator reports the print is complete."
+            elif state == "PAUSE":
+                reply = f"The print is paused at {pct} percent." if _is_dog() else f"Fabricator paused at {pct} percent."
+            else:
+                reply = f"The printer is {state.lower()}." if _is_dog() else f"Fabricator state: {state.lower()}."
+            if hms:
+                reply += f" Warning: {len(hms)} fault code(s) active."
+    print(f"[skull] Local printer_status -> {reply}")
+    _say(turn, reply)
+    return True
+
+
+def _h_quick_timer(intent, turn: _Turn) -> bool:
+    delay = int(intent.args["delay_seconds"])
+    msg = str(intent.args.get("message") or "Your timer is up.")
+    result = brain._execute_tool(
+        "set_reminder",
+        {"message": msg, "delay_seconds": delay},
+        role=_turn_role(turn),
+        from_web=turn.from_web,
+    )
+    print(f"[skull] Local quick_timer -> {result}")
+    if not isinstance(result, str) or not result.startswith("Reminder set"):
+        _say(turn, result or "Unable to set that timer.")
+        return True
+    if delay < 60:
+        span = f"{delay} second{'s' if delay != 1 else ''}"
+    elif delay % 3600 == 0:
+        hrs = delay // 3600
+        span = f"{hrs} hour{'s' if hrs != 1 else ''}"
+    elif delay % 60 == 0:
+        mins = delay // 60
+        span = f"{mins} minute{'s' if mins != 1 else ''}"
+    else:
+        mins, secs = divmod(delay, 60)
+        span = f"{mins} minutes and {secs} seconds"
+    reply = f"Timer set for {span}!" if _is_dog() else f"Chronometer armed for {span}."
+    _say(turn, reply)
+    return True
+
+
 def _match_personality_switch(text: str, ctx) -> intents.Intent | None:
     target = _personality_switch_target(text)
     return intents.Intent("personality_switch", {"target": target}) if target else None
@@ -2269,6 +2761,12 @@ _LOCAL_INTENTS = (
     (intents.web_access_code, _h_web_access_code),
     (intents.voice_cache_refresh, _h_voice_cache_refresh),
     (intents.tts_switch, _h_tts_switch),
+    (intents.dismiss_alerts, _h_dismiss_alerts),
+    (intents.candles_control, _h_candles),
+    (intents.time_date, _h_time_date),
+    (intents.distance, _h_distance),
+    (intents.printer_status, _h_printer_status),
+    (intents.quick_timer, _h_quick_timer),
     (intents.idle_observation, _h_idle_observation),
 )
 
@@ -2365,6 +2863,33 @@ def _deliver(ann: announcements.Announcement, on_wake) -> bool:
 
 
 
+def _preload_runtime_models() -> None:
+    """Warm up Silero VAD, neural speaker ID ONNX session, and (when active) local Piper TTS
+    at boot so the very first voice turn pays zero cold-start model load penalty without
+    pinning Piper ONNX weights in RAM on a 2 GiB Pi when ElevenLabs is active."""
+    if config.VAD_ENABLED:
+        try:
+            vad.load()
+            vad.load_slicer()
+        except Exception as e:
+            print(f"[skull] Boot VAD preload skipped: {e}")
+    try:
+        from core import speaker_id
+        speaker_id.load_model()
+        speaker_id._get_session(allow_download=False)
+    except Exception as e:
+        print(f"[skull] Boot speaker_id preload skipped: {e}")
+    use_eleven = (
+        config.TTS_BACKEND.lower() == "elevenlabs"
+        and bool((getattr(config, "ELEVENLABS_API_KEY", "") or "").strip())
+    )
+    if not use_eleven:
+        try:
+            tts.preload_piper()
+        except Exception as e:
+            print(f"[skull] Boot Piper preload skipped: {e}")
+
+
 def main():
     audio.wait_for_sound_server()
     brain.register_reload_cb(refresh_voice_cache)
@@ -2439,8 +2964,10 @@ def main():
     # and preloaded phrases regenerate with the current ElevenLabs voice this run.
     reset_voice_cache_if_requested()
 
-    # Pre-synthesize phrases in background while boot phrase is being generated
-    threading.Thread(target=_preload_phrases, daemon=True).start()
+    # Pre-synthesize phrases and warm up ONNX/TTS runtime models in background
+    # while the boot phrase is being generated.
+    threading.Thread(target=_preload_phrases, daemon=True, name="preload-phrases").start()
+    threading.Thread(target=_preload_runtime_models, daemon=True, name="preload-models").start()
 
     sfx.play("skull_boot", config.VOICE_OUTPUT_DEVICE)
     display.start_omnissiah_glyph(4.0)
@@ -2461,12 +2988,13 @@ def main():
             wifi_provisioner.stop_hotspot()
         print("[skull] Configured but not on Wi-Fi — waiting for the network to come up...")
         deadline = time.time() + 60.0
-        while time.time() < deadline and not _on_wifi(wifi_status):
+        while time.time() < deadline and not _on_wifi(wifi_status) and not _shutdown_event.is_set():
             watchdog.beat()
-            time.sleep(2.0)
+            if _shutdown_event.wait(2.0):
+                break
             wifi_status = wifi_provisioner.get_status(force=True)
 
-    if not config.is_configured() or not _on_wifi(wifi_status):
+    if (not config.is_configured() or not _on_wifi(wifi_status)) and not _shutdown_event.is_set():
         print("[skull] Appliance is unconfigured or has no Wi-Fi — raising setup hotspot AP...")
         wifi_provisioner.start_hotspot()
         _start_setup_announcement_repeater(120.0)
@@ -2474,13 +3002,15 @@ def main():
         # Stay here until the unit is configured AND on a real network. Previously a
         # configured unit left this loop at once and ran with the hotspot still up,
         # so it had no internet until someone intervened by hand.
-        while not config.is_configured() or not _on_wifi(wifi_status):
+        while (not config.is_configured() or not _on_wifi(wifi_status)) and not _shutdown_event.is_set():
             watchdog.beat()
-            time.sleep(1.0)
+            if _shutdown_event.wait(1.0):
+                break
             wifi_status = wifi_provisioner.get_status(force=True)
         stop_setup_repeater()
         wifi_provisioner.stop_hotspot()
-        print("[skull] Setup completed and network connected — proceeding to active operating mode.")
+        if not _shutdown_event.is_set():
+            print("[skull] Setup completed and network connected — proceeding to active operating mode.")
     
     try:
         boot_wav = _load_or_record_boot_wav()
@@ -2517,7 +3047,8 @@ def main():
     # (action, expires_at) while waiting for a spoken yes/no on update/reboot/shutdown.
     _pending_maintenance = None
 
-    while True:
+    try:
+      while not _shutdown_event.is_set():
         watchdog.beat()
         try:
             # Back at idle — undo any music ducking asynchronously (never when jumping
@@ -2675,7 +3206,7 @@ def main():
                         # reminder comes due, or when anything else is queued to be said.
                         delay = random.uniform(_IDLE_MIN, _IDLE_MAX)
                         t_end = time.time() + delay
-                        while not _idle_cancel.is_set():
+                        while not _idle_cancel.is_set() and not _shutdown_event.is_set():
                             now = time.time()
                             if now >= t_end:
                                 _idle_fired.set()
@@ -2694,11 +3225,17 @@ def main():
                     web.register_cancel_event(_idle_cancel)
                     announcements.register_wakeup(_idle_cancel)
 
-                    detected = wake_word.wait_for_wake_word(on_detected=on_wake, cancel=_idle_cancel)
+                    detected = wake_word.wait_for_wake_word(
+                        on_detected=on_wake,
+                        cancel=_AnyEvent(_idle_cancel, _shutdown_event),
+                    )
                     _idle_cancel.set()  # stop background threads if wake word fired first
 
                     web.register_cancel_event(None)
                     announcements.register_wakeup(None)
+
+                    if _shutdown_event.is_set():
+                        break
 
                     # Check if a web command came in during the wait
                     web_item = web.get_queued_command()
@@ -3017,9 +3554,14 @@ def main():
             _streamer = _ReplyStreamer(on_wake, on_first_clip=_on_first_clip)
             _brain_failed = False
             try:
-                reply, spotify_cmds = brain.respond(user_text, speaker_name=speaker_name, on_tool_use=_announce_search,
-                                                    on_text=None if _is_hymn_req else _streamer.feed,
-                                                    from_web=from_web)
+                reply, spotify_cmds = brain.respond(
+                    user_text,
+                    speaker_name=speaker_name,
+                    on_tool_use=_announce_search,
+                    on_text=None if _is_hymn_req else _streamer.feed,
+                    on_before_tools=None if _is_hymn_req else _streamer.pause_for_tools,
+                    from_web=from_web,
+                )
             except Exception as e:
                 print(f"[skull] Brain error: {e}")
                 _brain_failed = True
@@ -3230,7 +3772,9 @@ def main():
                 display.idle()
             except Exception:
                 pass
-            time.sleep(1.0)
+            _shutdown_event.wait(1.0)
+    finally:
+        shutdown(exit_process=True)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Omega-7 Servo Skull")

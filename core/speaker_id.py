@@ -129,6 +129,10 @@ def _beat_watchdog_if_main() -> None:
 _last_confident: tuple[str, float] | None = None
 _LAST_SPEAKER_PATH = pathlib.Path(config.data_path("last_speaker.json"))
 _last_confident_loaded = False
+_persist_lock = threading.Lock()
+_persist_gen_lock = threading.Lock()
+_persist_gen = 0
+_persist_thread: threading.Thread | None = None
 
 
 @dataclass(frozen=True)
@@ -675,27 +679,68 @@ def _load_last_confident() -> None:
         print(f"[speaker_id] Carrying '{name}' over from before the restart ({age:.0f}s ago).")
 
 
-def _remember_confident(name: str) -> None:
-    """Record a positive identification, in memory and on disk."""
-    global _last_confident
-    with _model_lock:
-        _last_confident = (name, time.time())
+def _write_last_confident(path: pathlib.Path, name: str, ts: float, gen: int) -> None:
+    with _persist_lock:
+        with _persist_gen_lock:
+            if gen != _persist_gen:
+                return
         try:
-            config.atomic_write(
-                _LAST_SPEAKER_PATH,
-                json.dumps({"name": name, "at": _last_confident[1]}),
-            )
+            config.atomic_write(path, json.dumps({"name": name, "at": ts}))
         except Exception as e:
             print(f"[speaker_id] Could not save the last speaker: {e}")
 
 
+def flush_continuity(timeout: float = 2.0) -> None:
+    """Wait briefly for any in-flight background continuity disk write to finish."""
+    t = _persist_thread
+    if t is not None and t.is_alive():
+        t.join(timeout=timeout)
+
+
+def _remember_confident(name: str, *, background: bool = False) -> None:
+    """Record a positive identification, in memory and on disk.
+
+    Live turns pass `background=True` so SD-card fsync never blocks turn latency;
+    direct/test callers remain synchronous. A monotonic generation guard under a
+    fast lock (never blocked by SD fsync) ensures a subsequent `_forget_confident()`
+    can never be overwritten by a stale write.
+    """
+    global _last_confident, _persist_gen, _persist_thread
+    ts = time.time()
+    path = _LAST_SPEAKER_PATH
+    with _model_lock:
+        _last_confident = (name, ts)
+        with _persist_gen_lock:
+            _persist_gen += 1
+            gen = _persist_gen
+    if background:
+        t = threading.Thread(
+            target=_write_last_confident,
+            args=(path, name, ts, gen),
+            daemon=True,
+            name="speaker-continuity",
+        )
+        _persist_thread = t
+        t.start()
+    else:
+        _write_last_confident(path, name, ts, gen)
+
+
 def _forget_confident() -> None:
     """Drop the carried-over speaker; a different voice is on the mic."""
-    global _last_confident
+    global _last_confident, _persist_gen
+    path = _LAST_SPEAKER_PATH
     with _model_lock:
         _last_confident = None
+        with _persist_gen_lock:
+            _persist_gen += 1
+            gen = _persist_gen
+    with _persist_lock:
+        with _persist_gen_lock:
+            if gen != _persist_gen:
+                return
         try:
-            _LAST_SPEAKER_PATH.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         except Exception:
             pass
 
@@ -1355,7 +1400,7 @@ def identify_speaker_result(
             )
             if best_name is not None and best_score >= thr and (margin is None or margin >= min_margin):
                 if update_continuity:
-                    _remember_confident(best_name)
+                    _remember_confident(best_name, background=True)
                 print(f"[speaker_id] Accepted speaker: {best_name} (cos={best_score:.3f})")
                 return SpeakerResult("accept", best_name, best_score, cmd_secs, "neural_accept")
             if not short and best_score < thr - band:
@@ -1401,7 +1446,7 @@ def identify_speaker_result(
                                         and (c_margin is None or c_margin >= min_margin)
                                     ):
                                         if update_continuity:
-                                            _remember_confident(c_name)
+                                            _remember_confident(c_name, background=True)
                                         print(
                                             f"[speaker_id] Accepted speaker via wake assist: {c_name} "
                                             f"(cos={c_score:.3f}, agree={agree:.3f}, voiced={combined_secs:.2f}s)"

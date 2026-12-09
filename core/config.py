@@ -373,12 +373,12 @@ BAMBU_PRINTER_ACCESS_CODE = _cfg("BAMBU_PRINTER_ACCESS_CODE", "")
 
 # Claude (Anthropic) powers the brain, idle utterances, memory extraction, and vision.
 CLAUDE_MODEL = _cfg("CLAUDE_MODEL", "claude-sonnet-5-5")
-# Voice-turn thinking mode: "disabled" (default — sends between_tools on Claude 5+
-# or disabled on Claude 4.x for minimum TTFT), "between_tools", "low", "medium",
-# "high", or "adaptive".
+# Voice-turn thinking mode: "disabled" (default — sends between_tools on claude-sonnet-5-5*,
+# omits thinking on claude-opus-5-5*/fable/mythos, and disabled on all other models for minimum TTFT),
+# or "between_tools", "low", "medium", "high", "adaptive".
 CLAUDE_THINKING = _cfg("CLAUDE_THINKING", "disabled")
-# OpenAI speech-to-text model: whisper-1 (default) or gpt-4o-mini-transcribe (faster, more accurate).
-STT_MODEL = _cfg("STT_MODEL", "whisper-1")
+# OpenAI speech-to-text model: gpt-4o-mini-transcribe (default, faster & more accurate) or whisper-1.
+STT_MODEL = _cfg("STT_MODEL", "gpt-4o-mini-transcribe")
 # Stream the recording to a realtime transcription session while it is captured,
 # so the transcript is ready when the speaker stops (falls back to STT_MODEL).
 STT_STREAMING = _cfg("STT_STREAMING", "true").lower() == "true"

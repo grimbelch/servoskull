@@ -33,6 +33,7 @@ def setup(pin: int) -> None:
         return
     try:
         GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
+        _pin = pin
     except Exception as e:
         print(f"[candles] GPIO setup warning ({e})")
 

@@ -1645,8 +1645,6 @@ def _tool_auspex_scan(i):
     try:
         from core import sfx as _sfx
         _sfx.play("scan_sweep")
-        import time as _time
-        _time.sleep(1.0)
         return _run_auspex_scan()
     except Exception as e:
         _display.stop_noosphere_scan()
@@ -2477,9 +2475,26 @@ _REMINDER_NOT_SET = ("Correction: this unit did not actually set a timer. "
 # caller (screensaver, hymn, personality farewell), so streaming stops there.
 _STREAM_BLOCKING_TOOLS = {"play_idle_animation", "play_ambient_hymn", "switch_personality"}
 
+# Strictly read-only network/lookup tools that are safe to execute concurrently when
+# a single assistant round emits multiple tool_use blocks. Hardware, audio, mic,
+# camera, biometric, display, and state-mutating tools MUST stay sequential.
+_PARALLEL_SAFE_TOOLS = frozenset({
+    "web_search", "news_search", "get_weather", "get_distance", "get_bambu_status",
+    "get_volume", "get_spotify_current_track", "list_reminders", "home_assistant_states",
+    "warhammer40k_rules", "netepic_rules", "netea_rules",
+    "necromunda_rules", "necromunda_weapon", "necromunda_rule", "necromunda_skills",
+    "necromunda_table", "necromunda_actions", "necromunda_territory", "necromunda_subtype",
+    "necromunda_setup", "necromunda_wound", "necromunda_fighter", "necromunda_gang_variant",
+    "necromunda_gang_rule", "necromunda_roster", "necromunda_equipment_cost",
+    "get_campaign_state", "get_class_trappings", "get_species_info", "list_campaigns",
+    "whfrp_bestiary", "whfrp_combat_status", "whfrp_lookup_character",
+    "whfrp_lookup_equipment", "whfrp_lookup_module", "whfrp_map_key",
+    "whfrp_read_section", "whfrp_rules", "whfrp_search_module",
+})
+
 
 def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
-            on_text=None, *, from_web: bool = False) -> tuple[str, list[tuple]]:
+            on_text=None, on_before_tools=None, *, from_web: bool = False) -> tuple[str, list[tuple]]:
     """Return (spoken_text, spotify_commands).
 
     on_tool_use: optional callback invoked with the list of slow tool names
@@ -2487,6 +2502,9 @@ def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
     give the user immediate "stand by" feedback before the call blocks.
     on_text: optional callback receiving the reply text in deltas as the model
     streams it, so the caller can start speaking before the reply is complete.
+    on_before_tools: optional callback invoked right before executing a round's
+    tools so a live audio streamer drains and releases locks before audio-using
+    tools (biometric enrollment, hymns, sfx) run.
     Raw model text: bracketed commands and *actions* are still in it (the TTS
     layer strips them). Not called for hymn requests or after a tool that
     replaces the spoken reply has run.
@@ -2494,13 +2512,19 @@ def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
     global _current_turn_from_web
     _current_turn_from_web = bool(from_web)
     try:
-        return _respond_impl(user_text, speaker_name=speaker_name, on_tool_use=on_tool_use, on_text=on_text)
+        return _respond_impl(
+            user_text,
+            speaker_name=speaker_name,
+            on_tool_use=on_tool_use,
+            on_text=on_text,
+            on_before_tools=on_before_tools,
+        )
     finally:
         _current_turn_from_web = False
 
 
 def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=None,
-                  on_text=None) -> tuple[str, list[tuple]]:
+                  on_text=None, on_before_tools=None) -> tuple[str, list[tuple]]:
     global _last_turn_tools
     m_intent = _mood_intent(user_text)
     if m_intent and m_intent != _mood.get():
@@ -2576,6 +2600,17 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
         whfrp_prompt = wfrp.get_persona_prompt()
         if whfrp_prompt:
             system = system + "\n\n" + whfrp_prompt
+    # Inline static Home Assistant entity allowlist at the end of the cached system
+    # prompt for authorized roles so Claude can invoke home_assistant_control directly
+    # without spending a 2-3s discovery round-trip on home_assistant_states.
+    if ident_role in ("owner", "household"):
+        try:
+            ha_domains = None if ident_role == "owner" else _HOUSEHOLD_HA_DOMAINS
+            ha_summary = home_assistant.prompt_summary(allowed_domains=ha_domains)
+            if ha_summary:
+                system = system + ha_summary
+        except Exception:
+            pass
     equip_hint = ""
     if _is_wfrp and user_text and any(k in user_text.lower() for k in ["equip", "trapping", "weapon", "armour", "armor", "item", "gear", "carry"]):
         equip_hint = "\n\nCRITICAL DIRECTIVE: The user is asking about character equipment or status. You MUST call whfrp_lookup_character(name='[Character Name]') to read live equipment and weapon details from the SQLite database before responding! DO NOT call warhammer40k_rules or rely on conversation memory."
@@ -2594,18 +2629,23 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
     # Record which tools fired so we can reconcile silent mode afterwards.
     tools_called: list[str] = []
     tool_results: dict[str, str] = {}
+    _exec_lock = threading.Lock()
 
     def _exec(name: str, tool_input: dict) -> str:
-        tools_called.append(name)
+        with _exec_lock:
+            tools_called.append(name)
         result = _execute_tool(name, tool_input, role=ident_role, from_web=_current_turn_from_web)
-        tool_results[name] = result
+        with _exec_lock:
+            tool_results[name] = result
         return result
 
     speaker_label = speaker_name if speaker_name else "Unknown"
     formatted_user_text = f"[{speaker_label}]: {user_text}"
 
     def _stream_text(delta: str) -> None:
-        if not any(t in _STREAM_BLOCKING_TOOLS for t in tools_called):
+        with _exec_lock:
+            blocked = any(t in _STREAM_BLOCKING_TOOLS for t in tools_called)
+        if not blocked:
             on_text(delta)
 
     stream_cb = _stream_text if on_text is not None and not _HYMN_INTENT_RE.search(user_text or "") else None
@@ -2623,6 +2663,8 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
         execute_tool=_exec,
         on_tool_use=on_tool_use,
         slow_tools=_SLOW_TOOLS,
+        parallel_tools=_PARALLEL_SAFE_TOOLS,
+        on_before_tools=on_before_tools,
         max_tokens=4096,
         on_text=stream_cb,
     )
@@ -2884,17 +2926,28 @@ def mark_daily_briefing_done() -> None:
 
 
 def generate_daily_briefing() -> str:
-    """Compile weather and news, then generate an immersive briefing."""
-    print("[brain] Generating proactive daily briefing...")
-    try:
-        weather_info = _tool_get_weather({})
-    except Exception as e:
-        weather_info = f"Failed to retrieve atmospheric readouts: {e}"
+    """Compile weather and news in parallel, then generate an immersive briefing."""
+    from concurrent.futures import ThreadPoolExecutor
 
-    try:
-        news_info = _search.get_curated_news()
-    except Exception as e:
-        news_info = f"Failed to poll news headlines: {e}"
+    print("[brain] Generating proactive daily briefing...")
+
+    def _fetch_weather() -> str:
+        try:
+            return _tool_get_weather({})
+        except Exception as e:
+            return f"Failed to retrieve atmospheric readouts: {e}"
+
+    def _fetch_news() -> str:
+        try:
+            return _search.get_curated_news()
+        except Exception as e:
+            return f"Failed to poll news headlines: {e}"
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="briefing") as pool:
+        weather_fut = pool.submit(_fetch_weather)
+        news_fut = pool.submit(_fetch_news)
+        weather_info = weather_fut.result()
+        news_info = news_fut.result()
 
     try:
         if config.get_personality_key() == "jax":

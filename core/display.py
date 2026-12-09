@@ -1748,25 +1748,39 @@ def _render_loop():
             pace(config.DISPLAY_FPS)
             continue
 
-        if _showing_custom_image:
-            if now >= _custom_image_expiry:
+        with _state_lock:
+            _show_custom = _showing_custom_image
+            if _show_custom and now >= _custom_image_expiry:
                 _showing_custom_image = False
                 _custom_image = None
                 _custom_reveal_src = None
-            else:
-                try:
-                    view = _reveal_view(now)
-                    if view is None:
-                        _blit_static(("custom", _custom_image_seq), lambda: _custom_image)
-                        pace(config.DISPLAY_STATIC_FPS)
-                    else:
-                        scale, px, py = view
-                        _blit(_pan_zoom_frame(_custom_reveal_src, scale, px, py))
-                        pace(config.DISPLAY_FPS)
-                except Exception as e:
-                    _render_error("custom image render", e)
+                _show_custom = False
+            elif _show_custom:
+                _snap_seq = _custom_image_seq
+                _snap_img = _custom_image
+                _snap_reveal_src = _custom_reveal_src
+                _snap_reveal_t0 = _custom_reveal_t0
+                _snap_reveal_pan = _custom_reveal_pan
+                _snap_expiry = _custom_image_expiry
+        if _show_custom:
+            try:
+                if _snap_reveal_src is None:
+                    if _snap_img is not None:
+                        _blit_static(("custom", _snap_seq), lambda: _snap_img)
                     pace(config.DISPLAY_STATIC_FPS)
-                continue
+                else:
+                    span = max(0.1, _snap_expiry - _snap_reveal_t0)
+                    u = min(1.0, max(0.0, (now - _snap_reveal_t0) / span))
+                    px0, py0, px1, py1 = _snap_reveal_pan
+                    scale = 1.0 + (KEN_BURNS_ZOOM - 1.0) * u
+                    px = px0 + (px1 - px0) * u
+                    py = py0 + (py1 - py0) * u
+                    _blit(_pan_zoom_frame(_snap_reveal_src, scale, px, py))
+                    pace(config.DISPLAY_FPS)
+            except Exception as e:
+                _render_error("custom image render", e)
+                pace(config.DISPLAY_STATIC_FPS)
+            continue
 
         if _speaking:
             target = _target_amp
@@ -2088,19 +2102,27 @@ def display_pil_image(pil_img, duration: float = 10.0, reveal: bool = False) -> 
         except Exception:
             pass
         if reveal:
-            _custom_reveal_src = _reveal_source(pil_img)
-            _custom_reveal_t0 = time.monotonic()
-            _custom_reveal_pan = _ken_burns_path(_custom_reveal_src.size)
+            new_reveal_src = _reveal_source(pil_img)
+            new_reveal_t0 = time.monotonic()
+            new_reveal_pan = _ken_burns_path(new_reveal_src.size)
         else:
-            _custom_reveal_src = None
+            new_reveal_src = None
+            new_reveal_t0 = 0.0
+            new_reveal_pan = (0.5, 0.5, 0.5, 0.5)
         # The settled frame is cropped from the original rather than from the
         # pre-scaled reveal source: the zoom's last frame and this are the same
         # view, but this one has not been through an extra resize, so the picture
         # it holds for the remaining ten seconds is the sharper of the two.
-        _custom_image = fit_to_panel(pil_img)
-        _custom_image_seq += 1
-        _custom_image_expiry = time.monotonic() + duration
-        _showing_custom_image = True
+        fitted_img = fit_to_panel(pil_img)
+        new_expiry = time.monotonic() + duration
+        with _state_lock:
+            _custom_reveal_src = new_reveal_src
+            _custom_reveal_t0 = new_reveal_t0
+            _custom_reveal_pan = new_reveal_pan
+            _custom_image = fitted_img
+            _custom_image_seq += 1
+            _custom_image_expiry = new_expiry
+            _showing_custom_image = True
         # The retrieval animation has a three-second minimum, and it outranks the
         # custom image in the render loop. That was swallowing the reveal's opening
         # hold: by the time the animation cleared, the zoom was already underway and
@@ -2444,8 +2466,10 @@ def get_state() -> dict:
     global _web_search_until, _rules_lookup_until, _news_fetch_until, _image_retrieval_until, _showing_alignment, _alignment_until
     global _showing_game
     now = time.monotonic()
+    with _state_lock:
+        show_custom = _showing_custom_image
     return {
-        "showing_custom_image": _showing_custom_image,
+        "showing_custom_image": show_custom,
         "showing_game": _showing_game,
         "active_idle_anim": _active_idle_anim,
         "speaking": _speaking,
@@ -2466,13 +2490,14 @@ def get_state() -> dict:
 
 
 def get_custom_image_bytes() -> bytes | None:
-    global _custom_image
-    if _custom_image is None:
+    with _state_lock:
+        img = _custom_image
+    if img is None:
         return None
     try:
         import io
         buf = io.BytesIO()
-        _custom_image.save(buf, format="JPEG")
+        img.save(buf, format="JPEG")
         return buf.getvalue()
     except Exception as e:
         print(f"[display] Failed to get custom image bytes: {e}")

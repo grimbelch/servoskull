@@ -1,4 +1,6 @@
 from __future__ import annotations
+import collections
+import contextlib
 import io
 import time
 import wave
@@ -172,6 +174,7 @@ def describe_volume() -> str:
 #
 # Both are set: PIPEWIRE_NODE for this stack, PULSE_SINK for a PulseAudio one.
 _SINK_ENV_VARS = ("PIPEWIRE_NODE", "PULSE_SINK")
+_sink_env_lock = threading.Lock()
 
 
 def _target_sink(sink: str | None) -> None:
@@ -181,6 +184,26 @@ def _target_sink(sink: str | None) -> None:
             os.environ[name] = sink
         else:
             os.environ.pop(name, None)
+
+
+@contextlib.contextmanager
+def _scoped_sink(sink: str | None):
+    """Apply PipeWire/PulseAudio sink routing ONLY while opening a stream, then restore.
+
+    PortAudio/PipeWire reads PIPEWIRE_NODE / PULSE_SINK when the stream opens; leaving
+    them mutated in process-wide os.environ can misroute concurrent InputStreams.
+    """
+    with _sink_env_lock:
+        saved = {name: os.environ.get(name) for name in _SINK_ENV_VARS}
+        _target_sink(sink)
+        try:
+            yield
+        finally:
+            for name, prev in saved.items():
+                if prev is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = prev
 
 
 def set_system_volume(level: str) -> str:
@@ -350,8 +373,9 @@ def record(seconds: float, device_index: int = -1, silence_threshold: int = 180,
             return np.zeros(0, dtype=np.int16)
         return np.concatenate(picked[::-1])[-n:, 0]
 
-    stream = sd.InputStream(samplerate=native, channels=1, dtype="int16",
-                            device=dev, callback=_cb)
+    with _scoped_sink(None):
+        stream = sd.InputStream(samplerate=native, channels=1, dtype="int16",
+                                device=dev, callback=_cb)
     t_start = time.monotonic()
     hard_deadline = t_start + seconds + 5.0  # wall-clock safety net; never hangs
     silent_chunks = 0
@@ -438,6 +462,20 @@ def record(seconds: float, device_index: int = -1, silence_threshold: int = 180,
             stream.stop()
         finally:
             stream.close()
+        # Flush any buffered VAD audio slice (or samples captured right before stop)
+        # to on_audio so StreamingTranscriber never loses the tail of the utterance.
+        if on_audio is not None:
+            tail_new = _new_samples()
+            if len(tail_new):
+                vad_pending.append(tail_new)
+            if vad_pending:
+                leftover = np.concatenate(vad_pending) if len(vad_pending) > 1 else vad_pending[0]
+                vad_pending.clear()
+                if len(leftover):
+                    try:
+                        on_audio(leftover.tobytes(), native)
+                    except Exception as e:
+                        print(f"[audio] on_audio flush error: {e}")
 
     data = _collected()
     frames = min(len(data), max_frames)
@@ -513,6 +551,52 @@ def pcm_to_wav_bytes(pcm: bytes, sample_rate: int) -> bytes:
 
 
 _audio_play_lock = threading.Lock()
+_output_rate_cache: dict[object, tuple[float, int]] = {}
+_OUTPUT_RATE_TTL = 30.0
+_MAX_STREAM_WEB_BYTES = 16 * 1024 * 1024  # cap accumulated web replay buffer per reply
+_STREAM_PREBUFFER_SECS = 0.10             # tiny initial prebuffer (~100 ms) to absorb jitter
+_STREAM_PREBUFFER_WAIT = 0.15             # max wait before starting stream with whatever arrived
+
+
+def _get_output_hw_rate(dev: int | None) -> int:
+    """Cached hardware output default sample rate (avoids querying PortAudio on every clip)."""
+    now = time.monotonic()
+    cached = _output_rate_cache.get(dev)
+    if cached is not None and (now - cached[0]) < _OUTPUT_RATE_TTL:
+        return cached[1]
+    try:
+        if dev is not None:
+            info = sd.query_devices(dev, "output")
+        else:
+            info = sd.query_devices(kind="output")
+        rate = int(info.get("default_samplerate", 44100))
+    except Exception:
+        rate = 44100
+    _output_rate_cache[dev] = (now, rate)
+    return rate
+
+
+def _system_play_wav_fallback(wav_bytes: bytes, target_sink: str | None = None) -> None:
+    import shutil, sys, tempfile
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tf.write(wav_bytes)
+            tmp_path = tf.name
+        try:
+            with _scoped_sink(target_sink):
+                if sys.platform == "darwin":
+                    subprocess.run(["afplay", tmp_path], check=False)
+                elif shutil.which("paplay"):
+                    subprocess.run(["paplay", tmp_path], check=False)
+                elif shutil.which("aplay"):
+                    subprocess.run(["aplay", "-q", tmp_path], check=False)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+    except Exception as fb_err:
+        print(f"[audio] System playback fallback error: {fb_err}")
 
 
 def play_wav_bytes(
@@ -543,7 +627,6 @@ def _play_wav_bytes_locked(
     output_device: int = None,
 ) -> None:
     """Body of play_wav_bytes. The caller must hold _audio_play_lock."""
-    import time, shutil, sys, tempfile
     try:
         from core import web
         web.publish_web_audio(wav_bytes)
@@ -560,27 +643,14 @@ def _play_wav_bytes_locked(
         data = data.mean(axis=1)
 
     sd_kwargs = {"channels": 1}
+    target_sink: str | None = None
     if output_device is not None:
         if isinstance(output_device, str):
-            _target_sink(output_device)
+            target_sink = output_device
         elif isinstance(output_device, int) and output_device >= 0:
-            _target_sink(None)
             sd_kwargs["device"] = output_device
-    else:
-        _target_sink(None)
 
-    def _get_target_rate():
-        try:
-            dev = sd_kwargs.get("device")
-            if dev is not None:
-                info = sd.query_devices(dev, "output")
-            else:
-                info = sd.query_devices(kind="output")
-            return int(info.get("default_samplerate", 44100))
-        except Exception:
-            return 44100
-
-    target_hw_rate = _get_target_rate()
+    target_hw_rate = _get_output_hw_rate(sd_kwargs.get("device"))
 
     for attempt in range(3):
         curr_rate = rate
@@ -638,39 +708,276 @@ def _play_wav_bytes_locked(
             duration = len(curr_data) / curr_rate + 5.0
             deadline = time.monotonic() + duration
 
-            with sd.OutputStream(**stream_kwargs) as stream:
+            with _scoped_sink(target_sink):
+                stream = sd.OutputStream(**stream_kwargs)
+            with stream:
                 while time.monotonic() < deadline:
                     if not stream.active:
                         break
                     watchdog.beat()
-                    time.sleep(0.05)
+                    if stop_event is not None:
+                        if stop_event.wait(0.05):
+                            break
+                    else:
+                        time.sleep(0.05)
             return
         except Exception as e:
             if attempt == 2:
                 print(f"[audio] sd.OutputStream final attempt failed ({e}) — trying system player fallback")
             else:
                 print(f"[audio] sd.OutputStream attempt {attempt+1} failed ({e}) — retrying with resampled audio...")
-                time.sleep(0.2)
+                # Skip backoff sleep when immediately falling back from an unsupported rate to HW rate.
+                if not (attempt == 0 and rate != target_hw_rate):
+                    time.sleep(0.2)
 
     # Fallback to system player if sounddevice OutputStream completely fails
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-            tf.write(wav_bytes)
-            tmp_path = tf.name
+    _system_play_wav_fallback(wav_bytes, target_sink=target_sink)
+
+
+def play_pcm_stream(
+    chunk_iter,
+    *,
+    amplitude_cb=None,
+    stop_event: threading.Event | None = None,
+    output_device=None,
+    publish_web: bool = True,
+) -> bool:
+    """Stream live `(sample_rate, pcm_int16_bytes)` chunks through ONE persistent OutputStream.
+
+    Audio begins playing as soon as the first PCM chunk arrives — eliminating both
+    whole-sentence synthesis waits and per-sentence PortAudio open/close overhead.
+    If a later chunk arrives at a different sample rate (e.g. ElevenLabs 16 kHz falling
+    back to Piper 22050 Hz mid-reply), it is resampled smoothly into the open stream.
+    Returns True if at least one chunk was played.
+    """
+    it = iter(chunk_iter)
+    first = None
+    for item in it:
+        if stop_event and stop_event.is_set():
+            return False
+        if item and item[1]:
+            first = item
+            break
+    if first is None:
+        return False
+
+    with _audio_play_lock:
+        return _play_pcm_stream_locked(
+            first,
+            it,
+            amplitude_cb=amplitude_cb,
+            stop_event=stop_event,
+            output_device=output_device,
+            publish_web=publish_web,
+        )
+
+
+def _play_pcm_stream_locked(
+    first: tuple[int, bytes],
+    rest_iter,
+    *,
+    amplitude_cb=None,
+    stop_event: threading.Event | None = None,
+    output_device=None,
+    publish_web: bool = True,
+) -> bool:
+    first_rate, first_pcm = int(first[0]), bytes(first[1])
+    sd_kwargs: dict = {"channels": 1}
+    target_sink: str | None = None
+    if output_device is not None:
+        if isinstance(output_device, str):
+            target_sink = output_device
+        elif isinstance(output_device, int) and output_device >= 0:
+            sd_kwargs["device"] = output_device
+
+    target_hw_rate = _get_output_hw_rate(sd_kwargs.get("device"))
+
+    buf_lock = threading.Lock()
+    buf_deque: collections.deque[np.ndarray] = collections.deque()
+    buf_offset = [0]
+    buffered_samples = [0]
+    producer_done = threading.Event()
+    playback_done = threading.Event()
+    prebuf_ready = threading.Event()
+    _current_amp = [0.0]
+    last_audio_at = [time.monotonic()]
+    web_pcm_parts: list[bytes] = []
+    web_pcm_bytes = [0]
+    stream_rate = first_rate
+
+    def _enqueue_pcm(sr: int, pcm: bytes) -> None:
+        if not pcm:
+            return
+        if len(pcm) & 1:
+            pcm = pcm[:-1]
+        if not pcm:
+            return
+        if sr != stream_rate:
+            pcm, _ = resample_pcm(pcm, sr, stream_rate)
+        arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if arr.size == 0:
+            return
+        if publish_web and web_pcm_bytes[0] < _MAX_STREAM_WEB_BYTES:
+            web_pcm_parts.append(pcm)
+            web_pcm_bytes[0] += len(pcm)
+        target_prebuf = int(stream_rate * _STREAM_PREBUFFER_SECS)
+        with buf_lock:
+            buf_deque.append(arr)
+            buffered_samples[0] += arr.size
+            last_audio_at[0] = time.monotonic()
+            if buffered_samples[0] >= target_prebuf:
+                prebuf_ready.set()
+
+    def amp_fn():
+        with buf_lock:
+            return _current_amp[0]
+
+    def callback(outdata, frames, time_info, status):
+        if stop_event and stop_event.is_set():
+            outdata.fill(0)
+            with buf_lock:
+                _current_amp[0] = 0.0
+            playback_done.set()
+            raise sd.CallbackStop()
+
+        filled = 0
+        with buf_lock:
+            while filled < frames and buf_deque:
+                head = buf_deque[0]
+                off = buf_offset[0]
+                avail = head.size - off
+                take = min(frames - filled, avail)
+                outdata[filled : filled + take, 0] = head[off : off + take]
+                filled += take
+                buffered_samples[0] = max(0, buffered_samples[0] - take)
+                if off + take >= head.size:
+                    buf_deque.popleft()
+                    buf_offset[0] = 0
+                else:
+                    buf_offset[0] = off + take
+            finished = (filled == 0 and not buf_deque and producer_done.is_set())
+            if filled < frames:
+                outdata[filled:, 0] = 0.0
+            if filled > 0:
+                _current_amp[0] = float(np.sqrt(np.mean(outdata[:filled, 0] ** 2)))
+                last_audio_at[0] = time.monotonic()
+            else:
+                _current_amp[0] = 0.0
+        if finished:
+            playback_done.set()
+            raise sd.CallbackStop()
+
+    # Open the single OutputStream, falling back from chunk rate -> hardware default rate.
+    stream = None
+    open_err = None
+    candidate_rates = [first_rate]
+    if target_hw_rate != first_rate:
+        candidate_rates.append(target_hw_rate)
+    for try_rate in candidate_rates:
         try:
-            if sys.platform == "darwin":
-                subprocess.run(["afplay", tmp_path], check=False)
-            elif shutil.which("paplay"):
-                subprocess.run(["paplay", tmp_path], check=False)
-            elif shutil.which("aplay"):
-                subprocess.run(["aplay", "-q", tmp_path], check=False)
+            stream_rate = try_rate
+            stream_kwargs = dict(sd_kwargs)
+            stream_kwargs["samplerate"] = stream_rate
+            stream_kwargs["callback"] = callback
+            stream_kwargs["blocksize"] = max(1, stream_rate // 20)
+            with _scoped_sink(target_sink):
+                stream = sd.OutputStream(**stream_kwargs)
+            break
+        except Exception as e:
+            open_err = e
+            stream = None
+
+    if stream is None:
+        print(f"[audio] play_pcm_stream OutputStream failed ({open_err}) — falling back to system player")
+        stream_rate = first_rate
+        fb_parts: list[bytes] = []
+        fb_bytes = 0
+
+        def _collect_fb(sr: int, pcm: bytes) -> None:
+            nonlocal fb_bytes
+            if not pcm:
+                return
+            if len(pcm) & 1:
+                pcm = pcm[:-1]
+            if not pcm:
+                return
+            if sr != stream_rate:
+                pcm, _ = resample_pcm(pcm, sr, stream_rate)
+            if fb_bytes < _MAX_STREAM_WEB_BYTES:
+                fb_parts.append(pcm)
+                fb_bytes += len(pcm)
+
+        _collect_fb(first_rate, first_pcm)
+        for item in rest_iter:
+            if stop_event and stop_event.is_set():
+                break
+            if item and item[1]:
+                _collect_fb(int(item[0]), bytes(item[1]))
+        all_pcm = b"".join(fb_parts)
+        if all_pcm:
+            wav_bytes = pcm_to_wav_bytes(all_pcm, stream_rate)
+            if publish_web:
+                try:
+                    from core import web
+                    web.publish_web_audio(wav_bytes)
+                except Exception:
+                    pass
+            _system_play_wav_fallback(wav_bytes, target_sink=target_sink)
+            return True
+        return False
+
+    # Seed the first chunk, start the producer, and allow up to 150 ms to accumulate
+    # ~100 ms of audio so a slow network does not stutter on the opening word.
+    _enqueue_pcm(first_rate, first_pcm)
+    if amplitude_cb is not None:
+        amplitude_cb(amp_fn)
+
+    def _producer():
+        try:
+            for item in rest_iter:
+                if stop_event and stop_event.is_set():
+                    break
+                if item and item[1]:
+                    _enqueue_pcm(int(item[0]), bytes(item[1]))
+        except Exception as e:
+            print(f"[audio] play_pcm_stream producer error: {e}")
         finally:
+            producer_done.set()
+            prebuf_ready.set()
+
+    prod_thread = threading.Thread(target=_producer, daemon=True, name="audio-pcm-prod")
+    prod_thread.start()
+    prebuf_ready.wait(timeout=_STREAM_PREBUFFER_WAIT)
+
+    try:
+        with stream:
+            last_beat_audio_at = 0.0
+            while not playback_done.is_set() and stream.active:
+                with buf_lock:
+                    recent_audio = last_audio_at[0]
+                    has_queued = bool(buf_deque)
+                # Beat watchdog ONLY while audio frames are actually progressing
+                # (never mask a deadlocked/stalled upstream producer from systemd).
+                if recent_audio > last_beat_audio_at or has_queued:
+                    watchdog.beat()
+                    last_beat_audio_at = recent_audio
+                if stop_event is not None:
+                    if stop_event.wait(0.05):
+                        break
+                else:
+                    playback_done.wait(0.05)
+    finally:
+        # On barge-in/shutdown, release _audio_play_lock immediately so the wake ping
+        # plays without waiting for an upstream producer blocked on queue.get().
+        if not (stop_event and stop_event.is_set()):
+            prod_thread.join(timeout=1.0)
+        if publish_web and web_pcm_parts:
             try:
-                os.unlink(tmp_path)
+                from core import web
+                web.publish_web_audio(pcm_to_wav_bytes(b"".join(web_pcm_parts), stream_rate))
             except Exception:
                 pass
-    except Exception as fb_err:
-        print(f"[audio] System playback fallback error: {fb_err}")
+    return True
 
 
 def _is_echo_cancel_sink(name_lower: str) -> bool:

@@ -127,6 +127,61 @@ def get_tools():
     return TOOLS if config.data_path("home_assistant.json").is_file() else []
 
 
+_ha_prompt_cache: tuple[str, int, int, dict] | None = None
+
+
+def _load_allowed_entities_cached() -> dict:
+    """Cached read of allowed entities from home_assistant.json (keyed by path + mtime/size)."""
+    global _ha_prompt_cache
+    path = config.data_path("home_assistant.json")
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    key_path = str(path)
+    if (_ha_prompt_cache is not None
+            and _ha_prompt_cache[0] == key_path
+            and _ha_prompt_cache[1] == st.st_mtime_ns
+            and _ha_prompt_cache[2] == st.st_size):
+        return _ha_prompt_cache[3]
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+        entities = settings.get("entities", {})
+        if not isinstance(entities, dict):
+            entities = {}
+    except (OSError, ValueError, TypeError):
+        entities = {}
+    _ha_prompt_cache = (key_path, st.st_mtime_ns, st.st_size, entities)
+    return entities
+
+
+def prompt_summary(allowed_domains: frozenset[str] | None = None) -> str:
+    """Static summary of configured Home Assistant entities & actions for the cached system prompt.
+
+    Inlining the exact entity IDs lets Claude call `home_assistant_control` directly
+    on round 1 instead of paying a 2-3s discovery round-trip via `home_assistant_states`.
+    """
+    entities = _load_allowed_entities_cached()
+    if not entities:
+        return ""
+    lines = []
+    for eid in sorted(entities):
+        if allowed_domains is not None:
+            domain = eid.split(".", 1)[0] if "." in eid else ""
+            if domain not in allowed_domains:
+                continue
+        actions = entities[eid]
+        act_str = ", ".join(str(a) for a in actions) if isinstance(actions, (list, tuple)) else str(actions)
+        lines.append(f"- {eid}: [{act_str}]")
+    if not lines:
+        return ""
+    return (
+        "\n\nALLOWED HOME ASSISTANT ENTITIES (you already know these exact IDs; call "
+        "home_assistant_control directly when the user's target is clear, or "
+        "home_assistant_states when checking live state):\n" + "\n".join(lines)
+    )
+
+
 HANDLERS = {
     "home_assistant_states": lambda args: _run(args),
     "home_assistant_control": lambda args: _run(args, control=True),
