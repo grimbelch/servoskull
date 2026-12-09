@@ -124,14 +124,14 @@ def set_mood(mood: str) -> str:
     mood = mood.upper()
     if mood not in MOODS:
         mood = _DEFAULT
-        
+
     with _state_lock:
         state = _get_state()
         prev = state.get("mood", _DEFAULT)
         state["mood"] = mood
-        state["set_at"] = time.monotonic()
+        state["set_at"] = time.time()
         _save_state(state)
-    
+
     if mood != prev:
         print(f"[mood] {prev} → {mood}")
     return mood
@@ -146,7 +146,16 @@ def drift() -> str | None:
     """
     state = _get_state()
     current = state.get("mood", _DEFAULT)
-    elapsed_minutes = (time.monotonic() - state.get("set_at", 0.0)) / 60.0
+    set_at = float(state.get("set_at", 0.0) or 0.0)
+    # Persisted rows older than this fix stored time.monotonic() (tiny values vs
+    # Unix epoch ~1.7e9); treat those as already aged past the ramp so drift
+    # recovers immediately, and clamp clock skew so prob never drops below 25%.
+    if 0.0 < set_at < 1_000_000_000.0:
+        elapsed_minutes = 25.0
+    elif set_at <= 0.0:
+        elapsed_minutes = 0.0
+    else:
+        elapsed_minutes = max(0.0, (time.time() - set_at) / 60.0)
 
     prob = min(0.50, 0.25 + elapsed_minutes * 0.01)
     if random.random() > prob:

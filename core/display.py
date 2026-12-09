@@ -162,6 +162,7 @@ _SHUFFLE_PHRASES = ("shuffle", "shuffled", "random", "randomise", "randomize", "
 
 _eye_style_gen = 0
 _eye_shuffles = False
+_skip_return_shuffle = False
 _mood_name = "DUTIFUL"
 
 
@@ -218,21 +219,28 @@ def eye_style_phrases() -> tuple[tuple[str, tuple[str, ...]], ...]:
                  for n in get_eye_styles())
 
 
-def _show_eye_style(name: str) -> bool:
+def _show_eye_style(name: str, *, wake: bool = True, keep_on_return: bool = True) -> bool:
     """Make the display module draw design `name`; bump the generation if it changed."""
-    global _eye_style_gen
+    global _eye_style_gen, _skip_return_shuffle
     if not (_display_module and hasattr(_display_module, 'set_eye_style')):
         return False
     if name == get_eye_style_shown():
+        if keep_on_return:
+            _skip_return_shuffle = True
+        if wake:
+            _poke()
         return True
     if not _display_module.set_eye_style(name):
         return False
     _eye_style_gen += 1
-    _poke()
+    if keep_on_return:
+        _skip_return_shuffle = True
+    if wake:
+        _poke()
     return True
 
 
-def _shuffle_eye(reason: str) -> None:
+def _shuffle_eye(reason: str, *, wake: bool = True, keep_on_return: bool = True) -> None:
     """Draw a new design for the shuffled eye."""
     if not _eye_shuffles:
         return
@@ -240,7 +248,7 @@ def _shuffle_eye(reason: str) -> None:
     if hasattr(_display_module, 'eye_style_for_mood'):
         mood_style = _display_module.eye_style_for_mood(_mood_name)
     name = pick_eye_style(_designs(), mood_style, get_eye_style_shown())
-    if _show_eye_style(name):
+    if _show_eye_style(name, wake=wake, keep_on_return=keep_on_return):
         print(f"[display] Eye shuffled ({reason}): {name}")
 
 
@@ -1451,7 +1459,7 @@ def _render_loop():
     global _rolling_die, _die_step, _showing_omnissiah_glyph, _showing_custom_image, _custom_image, _custom_image_expiry
     global _custom_reveal_src
     global _showing_alignment, _alignment_until, _showing_game
-    global _last_activity_time, _active_idle_anim, _custom_idle_expiry, _requested_idle_anim
+    global _last_activity_time, _active_idle_anim, _custom_idle_expiry, _requested_idle_anim, _skip_return_shuffle
     bezel = _make_bezel()
     mask = _make_iris_mask()
     eye_gen = _eye_style_gen
@@ -1806,7 +1814,13 @@ def _render_loop():
                 blink = math.sin(math.pi * p)  # 0 at edges, fully closed mid-blink
         if away:  # back from a screensaver or sleep
             away = False
-            _shuffle_eye("back from screensaver")
+            _active_idle_anim = None
+            if _skip_return_shuffle:
+                _skip_return_shuffle = False
+            else:
+                _shuffle_eye("back from screensaver", wake=False, keep_on_return=False)
+        else:
+            _skip_return_shuffle = False
         if eye_gen != _eye_style_gen:  # the eye style was switched: new bezel and aperture
             eye_gen = _eye_style_gen
             bezel = _make_bezel()
@@ -2243,12 +2257,23 @@ def mood_colour(mood: str) -> tuple[int, int, int]:
 
 
 def set_mood(mood: str) -> None:
-    """Tint the iris to match Omega-7's current disposition (see core/mood.py)."""
+    """Tint the iris and (in shuffle mode) switch directly to the new mood's eye."""
     global _mood_rgb, _mood_name
     new_mood = (mood or "").upper() or _mood_name
     if new_mood != _mood_name:
         _mood_name = new_mood
-        _shuffle_eye(f"mood {new_mood}")
+        if _eye_shuffles:
+            mood_style = (
+                _display_module.eye_style_for_mood(new_mood)
+                if hasattr(_display_module, 'eye_style_for_mood')
+                else None
+            )
+            wake_panel = not _panel_asleep
+            if mood_style and mood_style in _designs():
+                if _show_eye_style(mood_style, wake=wake_panel, keep_on_return=True):
+                    print(f"[display] Eye switched (mood {new_mood}): {mood_style}")
+            else:
+                _shuffle_eye(f"mood {new_mood}", wake=wake_panel, keep_on_return=True)
     if not _available:
         return
     _mood_rgb = _MOOD_COLOURS.get(_mood_name, (255, 40, 30))

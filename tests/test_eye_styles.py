@@ -37,6 +37,8 @@ def display(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "data_path", lambda n: tmp_path / n)
     monkeypatch.setattr(display, "_display_module", omega_display)
     monkeypatch.setattr(display, "_eye_shuffles", False)
+    monkeypatch.setattr(display, "_skip_return_shuffle", False)
+    monkeypatch.setattr(display, "_panel_asleep", False)
     monkeypatch.setattr(display, "_mood_name", "DUTIFUL")
     yield display
     omega_display.set_eye_style(eyes.DEFAULT)
@@ -57,24 +59,79 @@ def test_shuffle_picks_the_mood_eye_a_third_of_the_time_and_never_repeats():
     assert all(pick_eye_style(styles, "suspicious", "suspicious", rng) != "suspicious" for _ in range(200))
 
 
-def test_shuffle_redraws_on_mood_change_and_is_remembered(display):
+def test_shuffle_switches_to_matching_mood_eye_and_is_remembered(display):
     assert display.set_eye_style("shuffle")
     assert display.get_eye_style() == "shuffle"
-    seen = {display.get_eye_style_shown()}
-    for mood in ("SUSPICIOUS", "FERVENT", "MELANCHOLIC", "VIGILANT", "CONTEMPLATIVE", "DUTIFUL") * 3:
-        before = display.get_eye_style_shown()
-        display.set_mood(mood)
-        assert display.get_eye_style_shown() != before   # each new mood brings a new design
-        seen.add(display.get_eye_style_shown())
-    assert len(seen) > 3
+    for mood_name in ("SUSPICIOUS", "FERVENT", "MELANCHOLIC", "VIGILANT", "CONTEMPLATIVE", "DUTIFUL") * 2:
+        display.set_mood(mood_name)
+        assert display.get_eye_style_shown() == mood_name.lower()
+        assert display._skip_return_shuffle is True
 
+    display._skip_return_shuffle = False
     before = display.get_eye_style_shown()
     display.set_mood("DUTIFUL")                          # same mood again: no redraw
     assert display.get_eye_style_shown() == before
+    assert display._skip_return_shuffle is False
 
     display._eye_shuffles = False                        # as after a restart
     display._restore_eye_style()
     assert display.get_eye_style() == "shuffle"
+
+
+def test_mood_switch_respects_sleeping_panel(display, monkeypatch):
+    pokes = []
+    monkeypatch.setattr(display, "_poke", lambda activity=True: pokes.append(activity))
+    display.set_eye_style("shuffle")
+    pokes.clear()
+
+    display._panel_asleep = True
+    display.set_mood("FERVENT")
+    assert display.get_eye_style_shown() == "fervent"
+    assert pokes == []                                   # never wake a dark sleeping panel
+
+    display._panel_asleep = False
+    display.set_mood("VIGILANT")
+    assert display.get_eye_style_shown() == "vigilant"
+    assert len(pokes) == 1                               # awake panel surfaces the new mood eye
+
+
+def test_mood_drift_uses_wall_clock_and_recovers_legacy_monotonic(monkeypatch):
+    from core import mood
+
+    store = {"mood": "CONTEMPLATIVE", "set_at": 102.7}   # legacy time.monotonic() persisted across reboot
+    monkeypatch.setattr(mood, "_get_state", lambda: dict(store))
+    monkeypatch.setattr(mood, "_save_state", lambda s: store.update(s))
+    monkeypatch.setattr(mood.time, "time", lambda: 1_760_000_000.0)
+    # 0.45 is below the 0.50 cap for aged legacy rows (would have failed under monotonic mismatch)
+    monkeypatch.setattr(mood.random, "random", lambda: 0.45)
+
+    shifted = mood.drift()
+    assert shifted is not None and shifted != "CONTEMPLATIVE"
+    assert store["set_at"] == 1_760_000_000.0
+
+    # Future-skewed clock must never drop drift probability below the 25% base rate
+    store["set_at"] = 1_760_099_999.0
+    monkeypatch.setattr(mood.random, "random", lambda: 0.20)
+    assert mood.drift() is not None
+
+
+def test_idle_mood_drift_runs_in_silent_mode_but_not_sleep_hours(monkeypatch):
+    from core import main
+
+    calls = []
+    monkeypatch.setattr(main.mood, "drift", lambda: "FERVENT")
+    monkeypatch.setattr(main.display, "set_mood", lambda m: calls.append(m))
+
+    # Manual silent mode (waking hours): mood drifts and eye updates
+    monkeypatch.setattr(main.quiet, "is_in_sleep_hours", lambda: False)
+    assert main._maybe_drift_mood() == "FERVENT"
+    assert calls == ["FERVENT"]
+
+    # Sleep hours: mood stays quiet overnight
+    calls.clear()
+    monkeypatch.setattr(main.quiet, "is_in_sleep_hours", lambda: True)
+    assert main._maybe_drift_mood() is None
+    assert calls == []
 
 
 def test_a_chosen_style_stays_put(display):

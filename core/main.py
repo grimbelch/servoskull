@@ -1784,6 +1784,18 @@ def _h_active_game(intent, turn: _Turn) -> bool:
     return True
 
 
+def _maybe_drift_mood() -> str | None:
+    """Let Omega-7's mood (and matching eye style) drift during waking hours,
+    including while manual silent mode is suppressing unprompted chatter."""
+    if quiet.is_in_sleep_hours():
+        return None
+    new_mood = mood.drift()
+    if new_mood:
+        print(f"[skull] Mood drifted → {new_mood}")
+        display.set_mood(new_mood)
+    return new_mood
+
+
 def _h_shift_mood(intent, turn: _Turn) -> bool:
     result = brain._execute_tool("shift_mood", {"mood": intent.args["mood"]})
     print(f"[skull] {result}")
@@ -2384,13 +2396,10 @@ def main():
                         continue  # spoken at the top of the loop
 
                     elif not detected and _idle_fired.is_set():
+                        _maybe_drift_mood()
                         if quiet.is_silent():
                             print("[skull] Idle timeout — silent mode active, holding tongue.")
                             continue  # back to listening; no unprompted observation
-                        new_mood = mood.drift()
-                        if new_mood:
-                            print(f"[skull] Mood drifted → {new_mood}")
-                            display.set_mood(new_mood)
                         print("[skull] Idle timeout — generating ambient utterance...")
                         try:
                             utterance = brain.idle_utterance()
