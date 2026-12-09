@@ -278,6 +278,69 @@ def test_the_raw_capture_asks_parec_for_the_named_source(raw_capture):
     assert "--device=my_source" in cmd
     assert f"--rate={wake_word.TARGET_RATE}" in cmd
     assert "--format=s16le" in cmd and "--channels=1" in cmd
+    assert "--latency-msec=80" in cmd
+    assert "--process-time-msec=40" in cmd
+
+
+def test_raw_capture_drops_oldest_when_queue_full(raw_capture):
+    # More than 64 chunks queued before read() — oldest must be dropped so the
+    # newest audio is preserved for low-latency barge-in scoring.
+    blocks = [
+        (np.ones(wake_word.CHUNK, np.int16) * i).tobytes()
+        for i in range(1, 80)
+    ]
+    raw_capture["proc"] = _FakeProc(blocks)
+    cap = wake_word._NamedSourceCapture("s", gain=1.0)
+    with cap:
+        # Wait for the pump thread to finish pushing all 79 blocks.
+        cap._reader.join(timeout=2.0)
+        got = []
+        while True:
+            item = cap.read(0.0)
+            if item is None:
+                break
+            got.append(int(item[0]))
+    assert len(got) == 64
+    assert got[-1] == 79
+    assert got[0] == 16  # oldest 15 dropped, newest 64 kept
+
+
+def test_dual_source_barge_in_fires_from_aec_when_raw_is_drowned(monkeypatch):
+    """When raw mic is drowned by continuous speaker bleed (score=0.003), the
+    companion echo-cancelled stream still triggers barge-in promptly."""
+    from core import config as cfg
+
+    monkeypatch.setattr(cfg, "BARGE_IN_SOURCE", "raw_usb_mic", raising=False)
+    monkeypatch.setattr(cfg, "BARGE_IN_SOURCE_GAIN", 8.0, raising=False)
+    monkeypatch.setattr(cfg, "WAKE_CAPTURE", False, raising=False)
+    monkeypatch.setattr(cfg, "AUDIO_DEBUG", False, raising=False)
+    monkeypatch.setattr(wake_word.watchdog, "beat", lambda: None)
+    monkeypatch.setattr(wake_word, "MIC_STALL_SECS", 2.0)
+    monkeypatch.setattr(wake_word, "_barge_in_aec_source", lambda primary: "echo_cancel.source")
+
+    raw_model = _ScriptedModel([0.003, 0.002, 0.003, 0.002])
+    aec_model = _ScriptedModel([0.05, 0.85])
+    monkeypatch.setattr(wake_word, "_get_model", lambda: raw_model)
+    monkeypatch.setattr(wake_word, "_get_barge_aec_model", lambda: aec_model)
+
+    chunk = (np.ones(wake_word.CHUNK, np.int16) * 500).tobytes()
+    opened = []
+
+    def fake_popen(cmd, **kw):
+        opened.append(cmd)
+        return _FakeProc([chunk] * 4)
+
+    monkeypatch.setattr(wake_word.subprocess, "Popen", fake_popen)
+
+    woke = []
+    fired = wake_word.wait_for_wake_word(on_detected=lambda: woke.append(True), threshold=0.30)
+    assert fired is True
+    assert woke == [True]
+    assert len(opened) == 2
+    assert any("--device=raw_usb_mic" in cmd for cmd in opened)
+    assert any("--device=echo_cancel.source" in cmd for cmd in opened)
+    assert raw_model.resets == 2
+    assert aec_model.resets == 2
 
 
 def test_the_raw_capture_returns_one_chunk_at_a_time(raw_capture):

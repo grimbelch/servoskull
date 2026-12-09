@@ -710,7 +710,13 @@ def _announce_search(tool_names) -> None:
     threading.Thread(target=_play_search, daemon=True, name="search-announce").start()
 
 
-_ACK_DELAY_SECS = 0.35
+# Measured fast-path time from "Consulting the Machine God..." to the first
+# streamed ElevenLabs PCM packet is ~1.0-1.5s (Claude ~0.6-0.8s + ElevenLabs
+# ~0.45s), while a cached ack filler averages 2.16s and holds _speech_lock.
+# Waiting 2.0s lets normal replies skip the filler completely and start talking
+# right away, while genuinely slow turns (cold cache, heavy tools) still get
+# verbal confirmation.
+_ACK_DELAY_SECS = 2.0
 
 
 def _acknowledge(cancel: threading.Event | None = None) -> None:
@@ -833,7 +839,7 @@ def _load_or_record_boot_wav() -> bytes:
 _speak_seq_lock = threading.RLock()
 
 
-def _speak_clips(clips, on_wake, suppress_barge_in=None) -> bool:
+def _speak_clips(clips, on_wake, suppress_barge_in=None, on_interrupt=None) -> bool:
     """Play a sequence of WAV clips while listening for the wake word so the user
     can barge in. `clips` is any iterable; it may block between items while the
     next clip is still being synthesized.
@@ -888,6 +894,11 @@ def _speak_clips(clips, on_wake, suppress_barge_in=None) -> bool:
                 print("[skull] Interrupted — new command incoming.")
                 _stop_play.set()
                 _interrupted.set()
+                if on_interrupt:
+                    try:
+                        on_interrupt()
+                    except Exception:
+                        pass
                 if on_wake:
                     on_wake()
 
@@ -973,7 +984,7 @@ def _speak_interruptible(wav_bytes: bytes, on_wake, suppress_barge_in=None) -> b
     return _speak_clips([wav_bytes], on_wake, suppress_barge_in=suppress_barge_in)
 
 
-def _speak_pcm_stream(pcm_chunks, on_wake, suppress_barge_in=None, on_first_chunk=None) -> bool:
+def _speak_pcm_stream(pcm_chunks, on_wake, suppress_barge_in=None, on_first_chunk=None, on_interrupt=None) -> bool:
     """Play a live stream of `(sample_rate, pcm_int16_bytes)` chunks through one persistent
     OutputStream with barge-in and synchronized eye/display amplitude tracking.
 
@@ -1013,6 +1024,11 @@ def _speak_pcm_stream(pcm_chunks, on_wake, suppress_barge_in=None, on_first_chun
                 print("[skull] Interrupted — new command incoming.")
                 _stop_play.set()
                 _interrupted.set()
+                if on_interrupt:
+                    try:
+                        on_interrupt()
+                    except Exception:
+                        pass
                 if on_wake:
                     on_wake()
 
@@ -1106,6 +1122,7 @@ class _ReplyStreamer:
         self._clips: queue.Queue = queue.Queue()
         self._pcm_chunks: queue.Queue = queue.Queue(maxsize=64)
         self._stop_synth = threading.Event()
+        self.interrupted_event = threading.Event()
         self._done = threading.Event()
         self._seg_lock = threading.Lock()
         self._seg_seq = 0
@@ -1128,6 +1145,30 @@ class _ReplyStreamer:
             self._has_unflushed = True
             sentences = self._cutter.feed(delta)
         for sentence in sentences:
+            self._sentences.put(sentence)
+
+    def _on_barge_interrupt(self) -> None:
+        """Called the instant barge-in fires, before wake_ping finishes, so
+        llm.run_conversation() and TTS synthesis abort immediately."""
+        self.interrupted = True
+        self.interrupted_event.set()
+        self._stop_synth.set()
+        self._release_all_segs()
+
+    def flush_text(self) -> None:
+        """Non-blocking flush of buffered pre-tool text before a non-audio tool runs.
+
+        Lets the final pre-tool sentence play immediately while the tool executes
+        in parallel, and prevents Round 1 + Round 2 text from concatenating without
+        whitespace across tool boundaries.
+        """
+        with self._seg_lock:
+            if not self._has_unflushed or self._ended or self._abort or self.interrupted or self._done.is_set():
+                return
+            tail = self._cutter.flush()
+            self._cutter._emitted_any = False
+            self._has_unflushed = False
+        for sentence in tail:
             self._sentences.put(sentence)
 
     def pause_for_tools(self, timeout: float = 30.0) -> None:
@@ -1286,6 +1327,7 @@ class _ReplyStreamer:
                             self._on_wake,
                             suppress_barge_in=self._wake_guard,
                             on_first_chunk=self._mark_first_spoken,
+                            on_interrupt=self._on_barge_interrupt,
                         )
                     finally:
                         seg_closed.set()
@@ -1310,6 +1352,7 @@ class _ReplyStreamer:
                             _clip_seg_iter(),
                             self._on_wake,
                             suppress_barge_in=self._wake_guard,
+                            on_interrupt=self._on_barge_interrupt,
                         )
                     finally:
                         seg_closed.set()
@@ -2025,11 +2068,18 @@ def _is_dog() -> bool:
     return config.PERSONALITY.get("eye_animation") == "dog"
 
 
-def _say(turn: _Turn, text: str) -> bool:
-    """Speak a line with barge-in; an interruption skips the next wake-word wait."""
+def _say(turn: _Turn, text: str, *, before_play=None) -> bool:
+    """Speak a line with barge-in; an interruption skips the next wake-word wait.
+
+    If `before_play` is provided, it runs after TTS synthesis and before playback
+    so callers (such as dice rolls) can overlap synthesis with a visual animation.
+    """
     try:
+        wav = tts.synthesize(text)
+        if before_play is not None:
+            before_play()
         eyes.on()
-        if _speak_interruptible(tts.synthesize(text), turn.on_wake,
+        if _speak_interruptible(wav, turn.on_wake,
                                 suppress_barge_in=_wake_word_guard(text)):
             turn.skip_wake_word = True
             turn.woke_on_barge = True
@@ -2095,6 +2145,7 @@ def _h_briefing(intent, turn: _Turn) -> bool:
         try:
             briefing_text = brain.generate_daily_briefing()
             brain.mark_daily_briefing_done()
+            brain.record_assistant_turn(briefing_text)
             web.log_vox(config.SKULL_NAME, briefing_text)
             print(f"[skull] Daily Briefing: {briefing_text}")
             _say(turn, briefing_text)
@@ -2293,25 +2344,26 @@ def _deny_non_owner(turn: _Turn, what: str = "perform that action") -> bool:
 def _h_dice(intent, turn: _Turn) -> bool:
     a = intent.args
     role = _turn_role(turn)
-    if a["game"] == "necromunda":
-        result = brain._execute_tool(
-            "roll_necromunda_dice",
-            {"count": a["count"], "dice_type": a["dice_type"]},
-            role=role, from_web=turn.from_web)
-    elif a.get("sides") == 6 and "necromunda" in brain.get_current_game().lower():
-        # While Necromunda is the active game, a plain D6 is Necromunda's D6:
-        # rolled by its own roller and shown on its own dice. Asking for "three
-        # D6" mid-game should not quietly fall through to a generic roller.
-        result = brain._execute_tool(
-            "roll_necromunda_dice",
-            {"count": a["count"], "dice_type": "d6", "target": a["target"]},
-            role=role, from_web=turn.from_web)
-    else:
-        result = brain._execute_tool(
-            "roll_standard_dice",
-            {"count": a["count"], "sides": a["sides"], "target": a["target"]},
-            role=role, from_web=turn.from_web)
-    _say(turn, result)
+    with brain.defer_dice_settle() as settle:
+        if a["game"] == "necromunda":
+            result = brain._execute_tool(
+                "roll_necromunda_dice",
+                {"count": a["count"], "dice_type": a["dice_type"]},
+                role=role, from_web=turn.from_web)
+        elif a.get("sides") == 6 and "necromunda" in brain.get_current_game().lower():
+            # While Necromunda is the active game, a plain D6 is Necromunda's D6:
+            # rolled by its own roller and shown on its own dice. Asking for "three
+            # D6" mid-game should not quietly fall through to a generic roller.
+            result = brain._execute_tool(
+                "roll_necromunda_dice",
+                {"count": a["count"], "dice_type": "d6", "target": a["target"]},
+                role=role, from_web=turn.from_web)
+        else:
+            result = brain._execute_tool(
+                "roll_standard_dice",
+                {"count": a["count"], "sides": a["sides"], "target": a["target"]},
+                role=role, from_web=turn.from_web)
+        _say(turn, result, before_play=settle.wait_remaining)
     return True
 
 
@@ -3561,6 +3613,8 @@ def main():
                     on_tool_use=_announce_search,
                     on_text=None if _is_hymn_req else _streamer.feed,
                     on_before_tools=None if _is_hymn_req else _streamer.pause_for_tools,
+                    on_flush_text=None if _is_hymn_req else _streamer.flush_text,
+                    cancel_event=None if _is_hymn_req else _streamer.interrupted_event,
                     from_web=from_web,
                 )
             except Exception as e:

@@ -1,7 +1,9 @@
 from __future__ import annotations
+import contextlib
 import io
 import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
@@ -51,6 +53,18 @@ _model_lock = threading.Lock()
 # Serializes ONNX Runtime predict()/reset() on the shared openWakeWord Model so a
 # winding-down barge-in listener and a starting idle listener never invoke it concurrently.
 _oww_infer_lock = threading.Lock()
+
+# Companion openWakeWord Model for dual-source barge-in (echo-cancelled stream
+# alongside raw mic). Separate instance because openWakeWord holds stateful
+# rolling mel/embedding buffers per audio stream. Lazy-loaded only when needed.
+_aec_model = None
+_aec_model_path: str | None = None
+_aec_model_lock = threading.Lock()
+_oww_aec_infer_lock = threading.Lock()
+
+_aec_source_lock = threading.Lock()
+_aec_source_cache: tuple[float, str | None] | None = None
+_AEC_SOURCE_RETRY_SECS = 60.0
 
 
 # Final ~1.04 s (13 x 80 ms chunks) of the most recent clean idle wake trigger,
@@ -120,6 +134,56 @@ def _get_model() -> Model:
             _model = Model(wakeword_models=[m_path], inference_framework="onnx")
             _model_path = m_path
     return _model
+
+
+def _get_barge_aec_model() -> Model:
+    global _aec_model, _aec_model_path
+    raw_model = _wake_word_model()
+    m_path = os.path.abspath(raw_model) if os.path.exists(raw_model) else raw_model
+    with _aec_model_lock:
+        if _aec_model is None or _aec_model_path != m_path:
+            _aec_model = Model(wakeword_models=[m_path], inference_framework="onnx")
+            _aec_model_path = m_path
+    return _aec_model
+
+
+def _find_echo_cancel_source() -> str | None:
+    """Return the active PipeWire/PulseAudio echo-cancel source name, or None."""
+    global _aec_source_cache
+    now = time.monotonic()
+    with _aec_source_lock:
+        if _aec_source_cache is not None:
+            cached_at, cached_name = _aec_source_cache
+            if cached_name is not None or (now - cached_at) < _AEC_SOURCE_RETRY_SECS:
+                return cached_name
+    found: str | None = None
+    if shutil.which("pactl"):
+        try:
+            out = subprocess.run(
+                ["pactl", "list", "short", "sources"],
+                capture_output=True, text=True, timeout=2,
+            ).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    name = parts[1]
+                    low = name.lower()
+                    if ("echo_cancel" in low or "echo-cancel" in low) and not low.endswith(".monitor"):
+                        found = name
+                        break
+        except Exception:
+            found = None
+    with _aec_source_lock:
+        _aec_source_cache = (now, found)
+    return found
+
+
+def _barge_in_aec_source(primary_name: str) -> str | None:
+    """Echo-cancelled companion source for dual-source barge-in, if distinct from primary."""
+    aec_src = _find_echo_cancel_source()
+    if aec_src and aec_src != primary_name:
+        return aec_src
+    return None
 
 
 def _native_rate(device_index: int) -> int:
@@ -221,9 +285,13 @@ class _NamedSourceCapture:
         self.rate_label = f"{TARGET_RATE}Hz raw, gain {self.gain:g}x"
 
     def __enter__(self):
+        # Request low-latency 80ms buffering from PipeWire/PulseAudio; without
+        # --latency-msec parec defaults to a 2.0s buffer, leaving barge-in
+        # completely deaf for the first 2 seconds and bursty thereafter.
         self._proc = subprocess.Popen(
             ["parec", f"--device={self.name}", "--channels=1",
-             f"--rate={TARGET_RATE}", "--format=s16le"],
+             f"--rate={TARGET_RATE}", "--format=s16le",
+             "--latency-msec=80", "--process-time-msec=40"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         want = CHUNK * 2  # int16
@@ -236,7 +304,15 @@ class _NamedSourceCapture:
                 try:
                     self._q.put_nowait(buf)
                 except queue.Full:
-                    pass  # the scorer is behind; drop the oldest audio, not the newest
+                    # The scorer is behind; drop the oldest audio, not the newest.
+                    try:
+                        self._q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        self._q.put_nowait(buf)
+                    except queue.Full:
+                        pass
         self._reader = threading.Thread(target=_pump, daemon=True)
         self._reader.start()
         return self
@@ -266,7 +342,7 @@ class _NamedSourceCapture:
 
     def read(self, timeout: float):
         try:
-            buf = self._q.get(timeout=timeout)
+            buf = self._q.get(timeout=timeout) if timeout and timeout > 0 else self._q.get_nowait()
         except queue.Empty:
             return None
         samples = np.frombuffer(buf, dtype=np.int16)
@@ -313,6 +389,12 @@ def wait_for_wake_word(on_detected=None, cancel=None, threshold=None) -> bool:
     threshold overrides config.WAKE_WORD_THRESHOLD for this listener; the barge-in
     listener passes a lower one so the skull can be cut off mid-sentence.
 
+    When barge-in uses a raw mic source (BARGE_IN_SOURCE) and a PipeWire
+    echo-cancelled source is also present, both streams are scored in parallel:
+    the echo-cancelled stream cancels continuous streaming TTS bleed (-32 dB) so
+    the wake word fires at normal conversational volume, while the raw stream
+    covers loud close-up speech if WebRTC AEC attenuates double-talk.
+
     Returns True if wake word was detected, False if cancelled.
     """
     global _ww_consecutive_failures
@@ -325,54 +407,111 @@ def wait_for_wake_word(on_detected=None, cancel=None, threshold=None) -> bool:
     mode = "idle" if threshold is None else "barge-in"
     shown = float(getattr(config, "WAKE_WORD_THRESHOLD", 0.65)) if threshold is None else threshold
     capture = _capture_for(threshold)
+
+    aec_src = _barge_in_aec_source(capture.name) if (mode == "barge-in" and isinstance(capture, _NamedSourceCapture)) else None
+    aec_capture = _NamedSourceCapture(aec_src, gain=1.0) if aec_src else None
+    aec_oww = None
+    _recent_aec: deque = deque(maxlen=_CAPTURE_CHUNKS)
+    if aec_capture is not None:
+        try:
+            aec_oww = _get_barge_aec_model()
+            with _oww_aec_infer_lock:
+                aec_oww.reset()
+        except Exception as e:
+            print(f"[wake_word] Companion AEC wake model unavailable ({e}); using primary source only.")
+            aec_capture = None
+            aec_oww = None
+
+    src_desc = f"{capture.name} + {aec_src}" if aec_capture is not None else capture.name
     print(f"[skull] Listening for wake word ({_wake_word_model()}) at {capture.rate_label} "
-          f"[{mode}, threshold {shown:.2f}, {capture.name}]...")
+          f"[{mode}, threshold {shown:.2f}, {src_desc}]...")
+
+    def _score_chunk(model, infer_lock, recent_buf, chunk, tag: str) -> bool:
+        recent_buf.append(chunk)
+        rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
+        with infer_lock:
+            predictions = model.predict(chunk)
+        score = max(predictions.values()) if predictions else 0.0
+        from core import config as _cfg
+        # re-read per chunk so a live config edit takes effect without a restart
+        thr = float(getattr(_cfg, "WAKE_WORD_THRESHOLD", 0.65)) if threshold is None else threshold
+        if _cfg.AUDIO_DEBUG and (rms > 50 or score > 0.1):
+            print(f"[ww] ({tag}) rms={rms:.0f} score={score:.3f} (need >={thr:.2f})")
+        if score >= thr:
+            print(f"[skull] Wake word detected! (score={score:.3f} >= {thr:.2f}, {tag})")
+            if mode == "idle":
+                _store_wake_audio(recent_buf)
+            else:
+                clear_last_wake_audio()
+            if getattr(_cfg, "WAKE_CAPTURE", False):
+                _save_trigger_clip(recent_buf, score, tag, fired=True)
+
+            with _oww_infer_lock:
+                oww.reset()
+            if aec_oww is not None:
+                with _oww_aec_infer_lock:
+                    aec_oww.reset()
+            if on_detected:
+                on_detected()
+            return True
+        if getattr(_cfg, "WAKE_CAPTURE", False) and score >= getattr(_cfg, "WAKE_CAPTURE_FLOOR", 0.25):
+            # A near miss. Choosing a barge-in threshold means knowing what
+            # the summons that did NOT fire scored, and those leave no other
+            # trace — the log only ever records successes. Capture only:
+            # a miss is a miss, and must never stand in for a detection.
+            print(f"[ww] near miss: score={score:.3f} < {thr:.2f} ({tag})")
+            _save_trigger_clip(recent_buf, score, tag, fired=False)
+        return False
+
     try:
-        with capture:
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(capture)
+            active_aec = None
+            if aec_capture is not None and aec_oww is not None:
+                try:
+                    stack.enter_context(aec_capture)
+                    active_aec = aec_capture
+                except Exception as e:
+                    print(f"[wake_word] Companion AEC capture failed ({e}); continuing with primary source.")
+                    active_aec = None
+
             _ww_consecutive_failures = 0  # source opened successfully — reset counter
             last_audio = time.monotonic()
+            read_timeout = 0.05 if active_aec is not None else 0.1
             while True:
                 if cancel and cancel.is_set():
                     return False
-                audio = capture.read(0.1)
-                if audio is None:
+                audio = capture.read(read_timeout)
+                if audio is not None:
+                    last_audio = time.monotonic()
+                    watchdog.beat()  # audio is arriving: the mic stream is alive
+                    if _score_chunk(oww, _oww_infer_lock, _recent, audio, mode):
+                        return True
+                elif active_aec is None:
                     silent_for = time.monotonic() - last_audio
                     if silent_for > MIC_STALL_SECS or not capture.alive():
                         raise MicStalled(f"no audio from the microphone for {silent_for:.1f}s")
                     continue
-                last_audio = time.monotonic()
-                watchdog.beat()  # audio is arriving: the mic stream is alive
-                _recent.append(audio)
-                rms = float(np.sqrt(np.mean(audio.astype(np.float32) ** 2)))
-                with _oww_infer_lock:
-                    predictions = oww.predict(audio)
-                score = max(predictions.values()) if predictions else 0.0
-                from core import config as _cfg
-                # re-read per chunk so a live config edit takes effect without a restart
-                thr = float(getattr(_cfg, "WAKE_WORD_THRESHOLD", 0.65)) if threshold is None else threshold
-                if _cfg.AUDIO_DEBUG and (rms > 50 or score > 0.1):
-                    print(f"[ww] rms={rms:.0f} score={score:.3f} (need >={thr:.2f})")
-                if score >= thr:
-                    print(f"[skull] Wake word detected! (score={score:.3f} >= {thr:.2f}, {mode})")
-                    if mode == "idle":
-                        _store_wake_audio(_recent)
-                    else:
-                        clear_last_wake_audio()
-                    if getattr(_cfg, "WAKE_CAPTURE", False):
-                        _save_trigger_clip(_recent, score, mode, fired=True)
 
-                    with _oww_infer_lock:
-                        oww.reset()
-                    if on_detected:
-                        on_detected()
-                    return True
-                if getattr(_cfg, "WAKE_CAPTURE", False) and score >= getattr(_cfg, "WAKE_CAPTURE_FLOOR", 0.25):
-                    # A near miss. Choosing a barge-in threshold means knowing what
-                    # the summons that did NOT fire scored, and those leave no other
-                    # trace — the log only ever records successes. Capture only:
-                    # a miss is a miss, and must never stand in for a detection.
-                    print(f"[ww] near miss: score={score:.3f} < {thr:.2f} ({mode})")
-                    _save_trigger_clip(_recent, score, mode, fired=False)
+                if active_aec is not None:
+                    drained_aec = False
+                    while True:
+                        if cancel and cancel.is_set():
+                            return False
+                        aec_audio = active_aec.read(0.0)
+                        if aec_audio is None:
+                            break
+                        drained_aec = True
+                        watchdog.beat()
+                        if _score_chunk(aec_oww, _oww_aec_infer_lock, _recent_aec, aec_audio, "barge-in-aec"):
+                            return True
+                    if not drained_aec and not active_aec.alive():
+                        print("[wake_word] Companion AEC capture ended; continuing with primary source.")
+                        active_aec = None
+                    if audio is None:
+                        silent_for = time.monotonic() - last_audio
+                        if silent_for > MIC_STALL_SECS or not capture.alive():
+                            raise MicStalled(f"no audio from the microphone for {silent_for:.1f}s")
 
     except Exception as e:
         _ww_consecutive_failures += 1

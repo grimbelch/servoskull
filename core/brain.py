@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections import OrderedDict
+import contextlib
 from dataclasses import dataclass
 import json
 import pathlib
@@ -662,6 +663,38 @@ def _get_roll_faces() -> tuple:
     with _roll_lock:
         return _last_roll_faces
 
+_DICE_SETTLE_SECS = 1.55
+_dice_settle_local = threading.local()
+
+
+class _DeferredDiceSettle:
+    """Holds the landing timestamp when a caller overlaps TTS with the 3D die tumble."""
+
+    def __init__(self) -> None:
+        self.land_at: float | None = None
+
+    def wait_remaining(self) -> None:
+        if self.land_at is None:
+            return
+        rem = self.land_at - time.monotonic()
+        if rem > 0:
+            time.sleep(rem)
+
+
+@contextlib.contextmanager
+def defer_dice_settle():
+    """Defer `_trigger_dice_effects()`'s settle sleep so callers can synthesize TTS
+    while the 3D dice tumble animation and SFX are playing, then wait only for
+    whatever time remains before the dice land."""
+    state = _DeferredDiceSettle()
+    prev = getattr(_dice_settle_local, "state", None)
+    _dice_settle_local.state = state
+    try:
+        yield state
+    finally:
+        _dice_settle_local.state = prev
+
+
 def _trigger_dice_effects(display_val: int | str | None = None) -> None:
     try:
         from core import sfx as _sfx
@@ -679,9 +712,15 @@ def _trigger_dice_effects(display_val: int | str | None = None) -> None:
         print(f"[brain] Display roll failed: {e}")
 
     # Let the dice land before the skull starts talking over them. The throw
-    # plus its settle is ~1.6s; the result then stays up on its own.
-    import time as _time
-    _time.sleep(1.7)
+    # plus its settle is ~1.58s (1.30s tumble + 0.28s settle); the result then
+    # stays up on its own. When a caller uses `defer_dice_settle()`, hand back
+    # the landing deadline so TTS synthesis overlaps the tumble instead of
+    # adding another ~0.6s after the sleep.
+    deferred = getattr(_dice_settle_local, "state", None)
+    if deferred is not None:
+        deferred.land_at = time.monotonic() + _DICE_SETTLE_SECS
+        return
+    time.sleep(_DICE_SETTLE_SECS)
 
 
 def _simulate_necromunda(dice_type: str, count: int, target: int | None = None) -> str:
@@ -2390,6 +2429,27 @@ _REMINDER_NOT_SET = ("Correction: this unit did not actually set a timer. "
 # caller (screensaver, hymn, personality farewell), so streaming stops there.
 _STREAM_BLOCKING_TOOLS = {"play_idle_animation", "play_ambient_hymn", "switch_personality"}
 
+# Tools that play speech/SFX, record audio, or touch audio/mic locks and therefore
+# require any pre-tool streamed intro to drain and release audio locks before they
+# execute. Network/lookup tools (news_search, web_search, weather, rules, HA, etc.)
+# are NOT in this set so they execute immediately in parallel while pre-tool speech plays.
+_AUDIO_LOCKING_TOOLS = frozenset({
+    "register_face",
+    "register_voice",
+    "play_ambient_hymn",
+    "purge_identity",
+    "self_update",
+    "reboot_system",
+    "shutdown_system",
+    "switch_personality",
+    "roll_dice",
+    "roll_necromunda_dice",
+    "roll_standard_dice",
+    "roll_epic_dice",
+    "necromunda_attack",
+    "auspex_scan",
+})
+
 # Strictly read-only network/lookup tools that are safe to execute concurrently when
 # a single assistant round emits multiple tool_use blocks. Hardware, audio, mic,
 # camera, biometric, display, and state-mutating tools MUST stay sequential.
@@ -2409,7 +2469,8 @@ _PARALLEL_SAFE_TOOLS = frozenset({
 
 
 def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
-            on_text=None, on_before_tools=None, *, from_web: bool = False) -> tuple[str, list[tuple]]:
+            on_text=None, on_before_tools=None, on_flush_text=None, cancel_event=None,
+            *, from_web: bool = False) -> tuple[str, list[tuple]]:
     """Return (spoken_text, spotify_commands).
 
     on_tool_use: optional callback invoked with the list of slow tool names
@@ -2417,9 +2478,13 @@ def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
     give the user immediate "stand by" feedback before the call blocks.
     on_text: optional callback receiving the reply text in deltas as the model
     streams it, so the caller can start speaking before the reply is complete.
-    on_before_tools: optional callback invoked right before executing a round's
-    tools so a live audio streamer drains and releases locks before audio-using
-    tools (biometric enrollment, hymns, sfx) run.
+    on_before_tools: optional callback invoked right before executing audio/lock-using
+    tools (biometric enrollment, hymns, dice/sfx) so a live audio streamer drains and
+    releases locks before they run.
+    on_flush_text: optional non-blocking callback invoked before non-audio tools so
+    any buffered pre-tool clause flushes to TTS while the tool runs in parallel.
+    cancel_event: optional threading.Event set on barge-in to abort streaming/tool
+    rounds immediately instead of blocking the next recording on unused output.
     Raw model text: bracketed commands and *actions* are still in it (the TTS
     layer strips them). Not called for hymn requests or after a tool that
     replaces the spoken reply has run.
@@ -2433,13 +2498,16 @@ def respond(user_text: str, speaker_name: str | None = None, on_tool_use=None,
             on_tool_use=on_tool_use,
             on_text=on_text,
             on_before_tools=on_before_tools,
+            on_flush_text=on_flush_text,
+            cancel_event=cancel_event,
         )
     finally:
         _current_turn_from_web = False
 
 
 def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=None,
-                  on_text=None, on_before_tools=None) -> tuple[str, list[tuple]]:
+                  on_text=None, on_before_tools=None, on_flush_text=None,
+                  cancel_event=None) -> tuple[str, list[tuple]]:
     global _last_turn_tools
     m_intent = _mood_intent(user_text)
     if m_intent and m_intent != _mood.get():
@@ -2580,15 +2648,19 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
         slow_tools=_SLOW_TOOLS,
         parallel_tools=_PARALLEL_SAFE_TOOLS,
         on_before_tools=on_before_tools,
+        pause_tools=_AUDIO_LOCKING_TOOLS,
+        on_flush_text=on_flush_text,
+        cancel_event=cancel_event,
         max_tokens=4096,
         on_text=stream_cb,
     )
     _last_turn_tools = tools_called
+    _cancelled = bool(cancel_event is not None and cancel_event.is_set())
 
     # Safety net: if the user clearly asked to enter/leave silent mode but the
     # model only acknowledged it verbally (haiku often skips the tool call),
     # apply the change deterministically so quiet.json tracks reality.
-    if "set_quiet_mode" not in tools_called:
+    if not _cancelled and "set_quiet_mode" not in tools_called:
         intent = _quiet_intent(user_text)
         if intent is not None and intent != _quiet.is_silent():
             print(f"[brain] Silent-mode fallback: model skipped the tool — forcing silent={intent}")
@@ -2613,12 +2685,14 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
 
     spoken = _SPOTIFY_RE.sub(_extract_spotify, raw)
     spoken = _strip_actions(spoken).strip()
+    if _cancelled:
+        cmds.clear()
 
     hymn_allowed = (
         "play_ambient_hymn" in _TOOL_REGISTRY
         and "play_ambient_hymn" not in config.PERSONALITY.get("forbidden_tools", [])
     )
-    if hymn_allowed and "play_ambient_hymn" not in tools_called and _HYMN_INTENT_RE.search(user_text):
+    if not _cancelled and hymn_allowed and "play_ambient_hymn" not in tools_called and _HYMN_INTENT_RE.search(user_text):
         print(f"[brain] Hymn request detected but model skipped tool — triggering play_ambient_hymn fallback.")
         cmds[:] = [c for c in cmds if not (c[0] == "play" and c[1] and _HYMN_INTENT_RE.search(str(c[1])))]
         _exec("play_ambient_hymn", {"track_name": user_text})
@@ -2626,7 +2700,7 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
     # The same guard for artwork. The matcher in core.intents catches most of these
     # before the model is consulted; this is for the phrasings it does not, because
     # the model will otherwise describe a picture it never fetched and cannot see.
-    if "display_art" not in tools_called and user_text:
+    if not _cancelled and "display_art" not in tools_called and user_text:
         from core import intents as _intents
         _pic = _intents.show_picture(user_text.lower(), _intents.Context())
         if _pic is not None:
@@ -2639,7 +2713,7 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
     # for it. It can stop the skull saying a timer was set when none was: the whole
     # path works (set, list, fire, announce, clear), so a claim with no call behind
     # it is the model talking, not a broken reminder.
-    if user_text and _REMINDER_REQUEST_RE.search(user_text) and not (
+    if not _cancelled and user_text and _REMINDER_REQUEST_RE.search(user_text) and not (
             {"set_reminder"} & set(tools_called)):
         print("[brain] Reminder requested but set_reminder was never called.")
         spoken = (spoken or "").rstrip()

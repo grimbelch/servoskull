@@ -25,7 +25,8 @@ from core import config, watchdog
 def run_conversation(*, system: str, history: list[dict], user_text: str,
                      tools: list[dict], execute_tool, on_tool_use=None,
                      slow_tools=frozenset(), parallel_tools=frozenset(),
-                     on_before_tools=None, max_tokens: int = 4096,
+                     on_before_tools=None, pause_tools=None, on_flush_text=None,
+                     cancel_event=None, max_tokens: int = 4096,
                      system_suffix: str | None = None, long_cache: bool = False,
                      on_text=None, model: str | None = None) -> str:
     """Run the full tool-use loop and return the final assistant text.
@@ -35,9 +36,16 @@ def run_conversation(*, system: str, history: list[dict], user_text: str,
     slow_tools                                    names that should trigger on_tool_use
     parallel_tools                                explicit allowlist of read-only tools safe to
                                                   run concurrently when a round emits >1 tool_use
-    on_before_tools()                             optional hook called before executing any round's
-                                                  tools so a live audio streamer can drain and
-                                                  release locks before audio-using tools run
+    on_before_tools()                             optional hook called before executing tools that
+                                                  need audio/mic locks released (filtered by
+                                                  `pause_tools` when supplied)
+    pause_tools                                   optional set of tool names that trigger
+                                                  `on_before_tools`; if None, all tools trigger it
+    on_flush_text()                               optional non-blocking hook called before tools
+                                                  that do NOT pause playback so any buffered
+                                                  pre-tool sentence is flushed cleanly
+    cancel_event                                  optional threading.Event checked during streaming
+                                                  and between rounds to abort immediately on barge-in
     system_suffix                                 volatile per-turn context (date/speaker/facts/mood).
                                                   Sent with the new user turn, not in the system
                                                   prompt, so tools + system + history stay cacheable
@@ -55,7 +63,9 @@ def run_conversation(*, system: str, history: list[dict], user_text: str,
         history=history, user_text=user_text,
         tools=tools, execute_tool=execute_tool, on_tool_use=on_tool_use,
         slow_tools=slow_tools, parallel_tools=parallel_tools,
-        on_before_tools=on_before_tools, max_tokens=max_tokens, on_text=on_text,
+        on_before_tools=on_before_tools, pause_tools=pause_tools,
+        on_flush_text=on_flush_text, cancel_event=cancel_event,
+        max_tokens=max_tokens, on_text=on_text,
         model=model,
     )
 
@@ -281,7 +291,8 @@ class _ClaudeProvider:
 
     def run_conversation(self, *, system, system_suffix, history, user_text, tools, execute_tool,
                          on_tool_use, slow_tools, max_tokens, parallel_tools=frozenset(),
-                         on_before_tools=None, long_cache=False, on_text=None, model=None):
+                         on_before_tools=None, pause_tools=None, on_flush_text=None,
+                         cancel_event=None, long_cache=False, on_text=None, model=None):
         active_model = model or self._model
         system_blocks = _system_blocks(system, long_ttl=long_cache)
         messages = _normalize_messages(history)
@@ -311,6 +322,8 @@ class _ClaudeProvider:
         rounds = 0
         thinking_kw = _conversation_thinking_kwargs(active_model)
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return " ".join(texts)
             watchdog.beat()  # each round is bounded by the request timeout and retries
             # Only place Breakpoint #3 on messages[-1] once inside a tool loop;
             # on round 0 the user message carries ephemeral <turn_context> that
@@ -321,9 +334,18 @@ class _ClaudeProvider:
                 # Runaway tool loop: force a plain-text answer from what it has.
                 print(f"[llm] Tool-use limit ({_MAX_TOOL_ROUNDS} rounds) reached — requesting final answer.")
                 extra["tool_choice"] = {"type": "none"}
+            stream_parts: list[str] = []
+
+            def _wrapped_on_text(delta: str) -> None:
+                stream_parts.append(delta)
+                if on_text is not None:
+                    on_text(delta)
+
+            round_cb = _wrapped_on_text if on_text is not None else None
             try:
                 response = self._call_with_retry(
-                    on_text=on_text,
+                    on_text=round_cb,
+                    cancel_event=cancel_event,
                     model=active_model, max_tokens=max_tokens, system=system_blocks,
                     tools=tools, messages=messages, **extra,
                 )
@@ -333,13 +355,20 @@ class _ClaudeProvider:
                     active_model = self._model
                     thinking_kw = _conversation_thinking_kwargs(active_model)
                     extra = dict(thinking_kw)
+                    stream_parts.clear()
                     response = self._call_with_retry(
-                        on_text=on_text,
+                        on_text=round_cb,
+                        cancel_event=cancel_event,
                         model=active_model, max_tokens=max_tokens, system=system_blocks,
                         tools=tools, messages=messages, **extra,
                     )
                 else:
                     raise
+            if response is None:
+                partial = "".join(stream_parts).strip()
+                if partial:
+                    texts.append(partial)
+                return " ".join(texts)
             _log_cache(response, "run_conversation")
             round_text = " ".join(
                 b.text for b in response.content
@@ -347,6 +376,8 @@ class _ClaudeProvider:
             ).strip()
             if round_text:
                 texts.append(round_text)
+            if cancel_event is not None and cancel_event.is_set():
+                return " ".join(texts)
             if response.stop_reason != "tool_use" or rounds >= _MAX_TOOL_ROUNDS:
                 if (not round_text and last_tool_text_result
                         and len(last_tool_text_result) <= _MAX_FALLBACK_TOOL_TEXT
@@ -359,11 +390,23 @@ class _ClaudeProvider:
             rounds += 1
 
             tool_blocks = [b for b in response.content if getattr(b, "type", None) == "tool_use"]
-            if tool_blocks and on_before_tools is not None:
+            needs_pause = bool(
+                tool_blocks
+                and on_before_tools is not None
+                and (pause_tools is None or any(b.name in pause_tools for b in tool_blocks))
+            )
+            if needs_pause:
                 try:
                     on_before_tools()
                 except Exception as e:
                     print(f"[llm] before-tools hook error: {e}")
+            elif tool_blocks and on_flush_text is not None:
+                try:
+                    on_flush_text()
+                except Exception as e:
+                    print(f"[llm] flush-text hook error: {e}")
+            if cancel_event is not None and cancel_event.is_set():
+                return " ".join(texts)
 
             slow = [b.name for b in tool_blocks if b.name in slow_tools]
             if slow and on_tool_use is not None:
@@ -411,7 +454,7 @@ class _ClaudeProvider:
             messages.append({"role": "assistant", "content": response.content})
             messages.append({"role": "user", "content": tool_results})
 
-    def _call_with_retry(self, on_text=None, **kwargs):
+    def _call_with_retry(self, on_text=None, cancel_event=None, **kwargs):
         # Retries with backoff and the request timeout are handled by the SDK client.
         if on_text is None:
             return self._client.messages.create(**kwargs)
@@ -422,11 +465,17 @@ class _ClaudeProvider:
             with self._client.messages.stream(**kwargs) as stream:
                 for event in stream:
                     watchdog.beat()
+                    if cancel_event is not None and cancel_event.is_set():
+                        return None
                     if event.type == "text" and event.text:
                         emitted = True
                         on_text(event.text)
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
                 return stream.get_final_message()
         except Exception as e:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
             if emitted:
                 raise
             # Nothing was spoken yet, so a plain request loses nothing.
