@@ -19,24 +19,38 @@ _DEFAULT_STATE = {
     "sleep_schedule_enabled": True,
 }
 
-_state_lock = threading.Lock()
+_state_lock = threading.RLock()
+_cache: dict | None = None
+_cache_db_path: str | None = None
+
 
 def _get_state() -> dict:
-    state = dict(_DEFAULT_STATE)
-    saved = db.kv_get("quiet_state", {})
-    if isinstance(saved, dict):
-        state.update(saved)
-    return state
+    global _cache, _cache_db_path
+    cur_path = str(db._DB_PATH)
+    with _state_lock:
+        if _cache is not None and _cache_db_path == cur_path:
+            return dict(_cache)
+        state = dict(_DEFAULT_STATE)
+        saved = db.kv_get("quiet_state", {})
+        if isinstance(saved, dict):
+            state.update(saved)
+        _cache = dict(state)
+        _cache_db_path = cur_path
+        return state
+
 
 def _save_state(state: dict) -> None:
-    db.kv_set("quiet_state", state)
+    global _cache, _cache_db_path
+    with _state_lock:
+        db.kv_set("quiet_state", state)
+        _cache = dict(state)
+        _cache_db_path = str(db._DB_PATH)
 
-def is_in_sleep_hours() -> bool:
-    """Return True if current time falls within configured sleep schedule hours."""
-    state = _get_state()
+
+def _is_in_sleep_hours(state: dict) -> bool:
     if not state.get("sleep_schedule_enabled", True):
         return False
-        
+
     start = int(state.get("sleep_start_hour", 0))
     end = int(state.get("sleep_end_hour", 7))
 
@@ -49,11 +63,15 @@ def is_in_sleep_hours() -> bool:
         return now_hour >= start or now_hour < end
 
 
+def is_in_sleep_hours() -> bool:
+    """Return True if current time falls within configured sleep schedule hours."""
+    return _is_in_sleep_hours(_get_state())
+
+
 def is_silent() -> bool:
     """Return True if manual silent mode is active OR current time is in sleep hours."""
     state = _get_state()
-    manual_silent = bool(state.get("silent", False))
-    return manual_silent or is_in_sleep_hours()
+    return bool(state.get("silent", False)) or _is_in_sleep_hours(state)
 
 
 def set_silent(enabled: bool) -> bool:
@@ -104,6 +122,6 @@ def get_sleep_schedule() -> dict:
         "start_hour": int(state.get("sleep_start_hour", 0)),
         "end_hour": int(state.get("sleep_end_hour", 7)),
         "enabled": bool(state.get("sleep_schedule_enabled", True)),
-        "in_sleep_hours": is_in_sleep_hours(),
+        "in_sleep_hours": _is_in_sleep_hours(state),
     }
 

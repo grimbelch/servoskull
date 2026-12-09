@@ -14,6 +14,8 @@ Persisted history is plain {"role", "content"(str)} turns.
 
 from __future__ import annotations
 
+import threading
+
 from core import config, watchdog
 
 
@@ -22,7 +24,8 @@ from core import config, watchdog
 def run_conversation(*, system: str, history: list[dict], user_text: str,
                      tools: list[dict], execute_tool, on_tool_use=None,
                      slow_tools=frozenset(), max_tokens: int = 4096,
-                     system_suffix: str | None = None, on_text=None) -> str:
+                     system_suffix: str | None = None, long_cache: bool = False,
+                     on_text=None) -> str:
     """Run the full tool-use loop and return the final assistant text.
 
     execute_tool(name, input_dict) -> str        runs one tool, returns its result
@@ -31,6 +34,8 @@ def run_conversation(*, system: str, history: list[dict], user_text: str,
     system_suffix                                 volatile per-turn context (date/speaker/facts/mood).
                                                   Sent with the new user turn, not in the system
                                                   prompt, so tools + system + history stay cacheable
+    long_cache                                    if True, give Breakpoint #1 (tools+system) a 1h
+                                                  ephemeral TTL instead of the default 5m TTL
     on_text(delta: str)                           if given, responses are streamed and every piece of
                                                   assistant text is passed here as it arrives. The
                                                   returned text is exactly the concatenation of what
@@ -38,7 +43,8 @@ def run_conversation(*, system: str, history: list[dict], user_text: str,
                                                   has spoken the whole reply
     """
     return _provider().run_conversation(
-        system=system, system_suffix=system_suffix, history=history, user_text=user_text,
+        system=system, system_suffix=system_suffix, long_cache=long_cache,
+        history=history, user_text=user_text,
         tools=tools, execute_tool=execute_tool, on_tool_use=on_tool_use,
         slow_tools=slow_tools, max_tokens=max_tokens, on_text=on_text,
     )
@@ -64,6 +70,9 @@ def vision(system: str, jpeg_bytes: bytes, prompt: str, max_tokens: int = 150) -
 # after all of them, so it never invalidates the cached history.
 
 _EPHEMERAL = {"type": "ephemeral"}
+# 1-hour cache on the static tools+system prefix (~10k-16k tokens) so sporadic
+# desk conversations don't pay a full cache miss every 5 minutes.
+_EPHEMERAL_LONG = {"type": "ephemeral", "ttl": "1h"}
 
 # Per-request timeout (seconds) and SDK retries for connection errors, 429s and 5xx.
 _REQUEST_TIMEOUT = 45.0
@@ -81,8 +90,68 @@ _THINKING_HEADROOM = 4000
 _ONE_SHOT_CONFIG = {"effort": "low"}
 
 
-def _system_blocks(system: str) -> list[dict]:
-    return [{"type": "text", "text": system, "cache_control": _EPHEMERAL}]
+_OMIT_THINKING_PREFIXES = ("claude-opus-5-5", "claude-fable-", "claude-mythos-")
+
+
+def _conversation_thinking_kwargs(model: str | None = None) -> dict:
+    """Keep voice conversations snappy by turning off pre-response thinking by default.
+
+    Anthropic model support:
+      - claude-sonnet-5-5*: accepts {"type": "between_tools"} (rejects "disabled")
+      - claude-opus-5-5*, claude-fable-*, claude-mythos-*: reject both; omit `thinking`
+      - all other models (Opus 5, Sonnet 5, Haiku 5.5, Claude 4.x/3.x): accept "disabled"
+    Set CLAUDE_THINKING=low (or medium/high/adaptive/between_tools) in .env to override.
+    """
+    mode = (getattr(config, "CLAUDE_THINKING", "disabled") or "disabled").strip().lower()
+    if mode == "between_tools":
+        return {"thinking": {"type": "between_tools"}}
+    if mode in ("disabled", "off", "none", "false", "0"):
+        m = ((model if model is not None else getattr(config, "CLAUDE_MODEL", "")) or "").strip().lower()
+        if m.startswith("claude-sonnet-5-5"):
+            return {"thinking": {"type": "between_tools"}}
+        if m.startswith(_OMIT_THINKING_PREFIXES):
+            return {}
+        return {"thinking": {"type": "disabled"}}
+    if mode in ("low", "medium", "high"):
+        return {"output_config": {"effort": mode}}
+    if mode in ("adaptive", "on", "true", "1", "default"):
+        return {}
+    print(f"[llm] Unknown CLAUDE_THINKING={mode!r}; leaving model default thinking setting.")
+    return {}
+
+
+def _system_blocks(system: str, *, long_ttl: bool = False) -> list[dict]:
+    cc = _EPHEMERAL_LONG if long_ttl else _EPHEMERAL
+    return [{"type": "text", "text": system, "cache_control": cc}]
+
+
+def _normalize_messages(history: list[dict]) -> list[dict]:
+    """Ensure stored history satisfies Anthropic's strict role-alternation rules.
+
+    If history begins with an assistant turn (e.g. a proactive greeting recorded
+    after a reset), prepend a minimal synthetic user turn so that context is
+    preserved rather than dropped; merge consecutive same-role rows so the
+    Messages API never rejects a turn with HTTP 400.
+    """
+    normalized: list[dict] = []
+    for h in history:
+        role = h.get("role")
+        content = h.get("content")
+        if role not in ("user", "assistant"):
+            continue
+        if not normalized and role == "assistant":
+            normalized.append({"role": "user", "content": "(session resumed)"})
+        if normalized and normalized[-1]["role"] == role:
+            prev = normalized[-1]["content"]
+            if isinstance(prev, str) and isinstance(content, str):
+                normalized[-1]["content"] = f"{prev}\n\n{content}"
+            else:
+                prev_blocks = _as_blocks(normalized[-1])
+                add_blocks = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+                prev_blocks.extend(add_blocks)
+        else:
+            normalized.append({"role": role, "content": content})
+    return normalized
 
 
 def _as_blocks(message: dict) -> list:
@@ -93,16 +162,19 @@ def _as_blocks(message: dict) -> list:
     return content
 
 
-def _set_breakpoints(messages: list[dict], history_end: int) -> None:
-    """Mark the end of the stored history and the latest message; clear any others
-    so the request never exceeds the 4-breakpoint limit (the system block has one)."""
+def _set_breakpoints(messages: list[dict], history_end: int, *, include_latest: bool = False) -> None:
+    """Mark the end of the stored history (and the latest message during multi-round
+    tool loops); clear any others so the request never exceeds the 4-breakpoint limit."""
     for m in messages:
         c = m.get("content")
         if isinstance(c, list):
             for b in c:
                 if isinstance(b, dict):
                     b.pop("cache_control", None)
-    for idx in {history_end, len(messages) - 1}:
+    targets = {history_end}
+    if include_latest:
+        targets.add(len(messages) - 1)
+    for idx in targets:
         if 0 <= idx < len(messages):
             content = _as_blocks(messages[idx])
             if content and isinstance(content[-1], dict):
@@ -131,13 +203,26 @@ def _one_shot_text(response, where: str) -> str:
 # ── Provider (lazy, cached) ──────────────────────────────────────────────────────
 
 _cached: "_ClaudeProvider | None" = None
+_cached_key: tuple[str, str] | None = None
+_provider_lock = threading.Lock()
 
 
 def _provider() -> "_ClaudeProvider":
-    global _cached
-    if _cached is None:
-        _cached = _ClaudeProvider()
-    return _cached
+    global _cached, _cached_key
+    want = (config.ANTHROPIC_API_KEY, config.CLAUDE_MODEL)
+    old = None
+    with _provider_lock:
+        if _cached is None or _cached_key != want:
+            old = _cached
+            _cached = _ClaudeProvider()
+            _cached_key = want
+        provider = _cached
+    if old is not None:
+        try:
+            old._client.close()
+        except Exception:
+            pass
+    return provider
 
 
 class _ClaudeProvider:
@@ -152,9 +237,9 @@ class _ClaudeProvider:
         self._model = config.CLAUDE_MODEL
 
     def run_conversation(self, *, system, system_suffix, history, user_text, tools, execute_tool,
-                         on_tool_use, slow_tools, max_tokens, on_text=None):
-        system_blocks = _system_blocks(system)
-        messages = [{"role": h["role"], "content": h["content"]} for h in history]
+                         on_tool_use, slow_tools, max_tokens, long_cache=False, on_text=None):
+        system_blocks = _system_blocks(system, long_ttl=long_cache)
+        messages = _normalize_messages(history)
         history_end = len(messages) - 1
         if system_suffix:
             user_content = [
@@ -163,7 +248,15 @@ class _ClaudeProvider:
             ]
         else:
             user_content = user_text
-        messages.append({"role": "user", "content": user_content})
+        # If stored history somehow ended on a user turn (e.g. crashed mid-turn),
+        # merge so user/assistant roles still strictly alternate.
+        if messages and messages[-1]["role"] == "user":
+            prev_blocks = _as_blocks(messages[-1])
+            add_blocks = [{"type": "text", "text": user_content}] if isinstance(user_content, str) else list(user_content)
+            prev_blocks.extend(add_blocks)
+            history_end = len(messages) - 2
+        else:
+            messages.append({"role": "user", "content": user_content})
 
         last_tool_text_result = ""
         # Text from every round, in order. A round that ends in a tool call may
@@ -171,10 +264,14 @@ class _ClaudeProvider:
         # that has already been spoken, so it belongs in the returned reply too.
         texts: list[str] = []
         rounds = 0
+        thinking_kw = _conversation_thinking_kwargs(self._model)
         while True:
             watchdog.beat()  # each round is bounded by the request timeout and retries
-            _set_breakpoints(messages, history_end)
-            extra = {}
+            # Only place Breakpoint #3 on messages[-1] once inside a tool loop;
+            # on round 0 the user message carries ephemeral <turn_context> that
+            # is stripped before saving to history, so caching it would never be read.
+            _set_breakpoints(messages, history_end, include_latest=(rounds > 0))
+            extra = dict(thinking_kw)
             if rounds >= _MAX_TOOL_ROUNDS:
                 # Runaway tool loop: force a plain-text answer from what it has.
                 print(f"[llm] Tool-use limit ({_MAX_TOOL_ROUNDS} rounds) reached — requesting final answer.")
@@ -185,7 +282,10 @@ class _ClaudeProvider:
                 tools=tools, messages=messages, **extra,
             )
             _log_cache(response, "run_conversation")
-            round_text = " ".join(b.text for b in response.content if hasattr(b, "text") and b.text).strip()
+            round_text = " ".join(
+                b.text for b in response.content
+                if getattr(b, "type", None) == "text" and getattr(b, "text", None)
+            ).strip()
             if round_text:
                 texts.append(round_text)
             if response.stop_reason != "tool_use" or rounds >= _MAX_TOOL_ROUNDS:
@@ -211,7 +311,9 @@ class _ClaudeProvider:
             for block in response.content:
                 if getattr(block, "type", None) != "tool_use":
                     continue
+                watchdog.beat()
                 result = execute_tool(block.name, dict(block.input))
+                watchdog.beat()
                 if isinstance(result, str) and result.strip():
                     last_tool_text_result = result.strip()
                 tool_results.append({
@@ -241,8 +343,15 @@ class _ClaudeProvider:
             if emitted:
                 raise
             # Nothing was spoken yet, so a plain request loses nothing.
+            watchdog.beat()
             print(f"[llm] Streaming failed before any text ({type(e).__name__}: {e}) — retrying unstreamed.")
-            response = self._client.messages.create(**kwargs)
+            fallback_client = (
+                self._client.with_options(max_retries=1)
+                if hasattr(self._client, "with_options")
+                else self._client
+            )
+            response = fallback_client.messages.create(**kwargs)
+            watchdog.beat()
             for block in response.content:
                 if getattr(block, "type", None) == "text" and block.text:
                     on_text(block.text)

@@ -38,6 +38,8 @@ _NET_PROBE = ("api.anthropic.com", 443)
 _NET_EVERY_SECS = 30.0
 _NET_FAILS_OFFLINE = 2
 _NET_BOOT_GRACE_SECS = 180.0   # Wi-Fi can take a minute to come up after boot
+_BT_CHECK_AWAKE_SECS = 10.0
+_BT_CHECK_SLEEP_SECS = 60.0
 
 
 @dataclass
@@ -215,14 +217,17 @@ def _tell_arrival() -> None:
 
 
 def _loop() -> None:
-    from core import display, mood, temperature
+    from core import display, mood, quiet, temperature
     bt = _bt_sink_present()
+    last_bt_check = time.monotonic()
     was_present = present()
     uv_events = temperature.power_status().get("events", 0)
-    tick = 0
     while True:
         try:
-            if tick % 3 == 0:
+            now = time.monotonic()
+            bt_interval = _BT_CHECK_SLEEP_SECS if quiet.is_in_sleep_hours() else _BT_CHECK_AWAKE_SECS
+            if now - last_bt_check >= bt_interval:
+                last_bt_check = now
                 now_bt = _bt_sink_present()
                 if now_bt and not bt:
                     print("[eyes] Bluetooth speaker connected.")
@@ -247,7 +252,6 @@ def _loop() -> None:
             eyes.set_status(*compose(gather(bt)))
         except Exception as e:
             print(f"[eyes] Status watch error: {e}")
-        tick += 1
         time.sleep(TICK_SECS)
 
 

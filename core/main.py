@@ -84,10 +84,37 @@ _cogitation_wavs: list = []
 _search_wavs: list = []
 _ack_wavs: list = []
 _silence_wavs: list = []
+_barge_wavs: list = []
 
 # Serialises filler speech (search announcement + cogitation) so two threads never
 # open the output device at once. The final reply plays after these are done.
 _speech_lock = threading.RLock()
+_ack_started_at: float = 0.0
+_turn_reply_started = threading.Event()
+_active_ack_cancel: threading.Event | None = None
+
+
+def _barge_phrases() -> list[str]:
+    if config.PERSONALITY.get("eye_animation") == "dog":
+        return [
+            "Woof?",
+            "Bark!",
+            "Ready to play!",
+            "I'm here!",
+            "What is it, buddy?",
+            "Did someone say Jax?",
+        ]
+    return [
+        "Ah, yes?",
+        "Speak.",
+        "Yes?",
+        "Proceed.",
+        "Command me.",
+        "Why must you interrupt me?",
+        f"Again you interrupt {config.SKULL_NAME}?",
+        "This had better be important.",
+        "Insufferable. What is it?",
+    ]
 
 
 # ── ElevenLabs voice cache for the canned phrases ──────────────────────────────
@@ -453,24 +480,43 @@ def _stop_printer_repeats() -> None:
         monitor.cancel_repeater()
 
 
-def _preload_phrases(show_progress: bool = False) -> None:
-    global _wake_wavs, _cogitation_wavs, _search_wavs, _ack_wavs, _silence_wavs
-    key = (getattr(config, "ELEVENLABS_API_KEY", "") or "").strip()
-    if not key:
-        print("[skull] ElevenLabs API key not set — phrase preloading skipped, using local Piper TTS.")
-        return
+def _piper_cached(text: str) -> bytes:
+    """Synthesize `text` with local Piper, caching the WAV to disk so non-ElevenLabs
+    boots still preload canned phrases into RAM without live synth inside _speech_lock."""
+    key = f"piper:{config.SKULL_NAME}:{config.PIPER_MODEL_PATH}:{text}".encode("utf-8")
+    path = _VOICE_CACHE_DIR / f"piper_{hashlib.sha1(key).hexdigest()[:16]}.wav"
+    if path.exists():
+        cached = path.read_bytes()
+        if cached[:4] == b"RIFF" and len(cached) > 44:
+            return cached
+    wav = tts.synthesize_piper(text)
+    try:
+        config.atomic_write(path, wav)
+    except Exception as e:
+        print(f"[skull] Piper voice cache write error: {e}")
+    return wav
 
-    wake, cog, search, ack, silence = [], [], [], [], []
+
+def _preload_phrases(show_progress: bool = False) -> None:
+    global _wake_wavs, _cogitation_wavs, _search_wavs, _ack_wavs, _silence_wavs, _barge_wavs
+    key = (getattr(config, "ELEVENLABS_API_KEY", "") or "").strip()
+    use_eleven = bool(key)
+    if not use_eleven:
+        print("[skull] ElevenLabs API key not set — preloading canned phrases with local Piper TTS.")
+
+    wake, cog, search, ack, silence, barge = [], [], [], [], [], []
     lists_and_targets = [
         (config.WAKE_PHRASES, wake),
         (config.COGITATION_PHRASES, cog),
         (config.SEARCH_PHRASES, search),
         (config.ACK_PHRASES, ack),
         (config.SILENCE_PHRASES, silence),
+        (_barge_phrases(), barge),
     ]
 
     total_phrases = sum(len(phrases) for phrases, _ in lists_and_targets)
     done_count = 0
+    used_piper_fallback = not use_eleven
 
     if show_progress:
         display.start_update_progress()
@@ -479,18 +525,27 @@ def _preload_phrases(show_progress: bool = False) -> None:
     try:
         for phrases, target_list in lists_and_targets:
             for phrase in phrases:
-                try:
-                    target_list.append(_eleven_cached(phrase))
-                except Exception as e:
-                    print(f"[skull] ElevenLabs phrase preloading halted ({e}) — using local Piper TTS.")
-                    _wake_wavs = wake
-                    _cogitation_wavs = cog
-                    _search_wavs = search
-                    _ack_wavs = ack
-                    _silence_wavs = silence
-                    if show_progress:
-                        display.stop_update_progress()
-                    return
+                wav = None
+                if use_eleven:
+                    try:
+                        wav = _eleven_cached(phrase)
+                    except Exception as e:
+                        print(f"[skull] ElevenLabs phrase preloading halted ({e}) — finishing preload with local Piper TTS.")
+                        use_eleven = False
+                        used_piper_fallback = True
+                if wav is None:
+                    try:
+                        wav = _piper_cached(phrase)
+                    except Exception as e:
+                        print(f"[skull] Piper phrase preloading failed ({e}) — leaving remaining phrases uncached.")
+                        _wake_wavs = wake
+                        _cogitation_wavs = cog
+                        _search_wavs = search
+                        _ack_wavs = ack
+                        _silence_wavs = silence
+                        _barge_wavs = barge
+                        return
+                target_list.append(wav)
                 done_count += 1
                 if show_progress and total_phrases > 0:
                     pct = (done_count / total_phrases) * 100.0
@@ -502,7 +557,9 @@ def _preload_phrases(show_progress: bool = False) -> None:
         _search_wavs = search
         _ack_wavs = ack
         _silence_wavs = silence
-        print(f"[skull] Phrases preloaded ({done_count}/{total_phrases} elevenlabs voice, cached)")
+        _barge_wavs = barge
+        backend_label = "piper voice" if used_piper_fallback else "elevenlabs voice"
+        print(f"[skull] Phrases preloaded ({done_count}/{total_phrases} {backend_label}, cached)")
         if show_progress:
             display.set_update_progress(100.0, "REBUILT")
             time.sleep(1.5)
@@ -512,36 +569,62 @@ def _preload_phrases(show_progress: bool = False) -> None:
 
 
 def _announce_search(tool_names) -> None:
-    """Immediate spoken 'stand by' before a slow tool call. Called from brain.respond()."""
-    print(f"[skull] Slow tool starting ({', '.join(tool_names)}) — announcing.")
-    wav = None
-    if _search_wavs:
-        wav = random.choice(_search_wavs)
-    with _speech_lock:
-        try:
-            if wav is not None:
-                audio.play_wav_bytes(wav, output_device=config.VOICE_OUTPUT_DEVICE)
-            else:
-                # Phrases not preloaded yet — synthesize one on the spot.
-                audio.play_wav_bytes(
-                    tts.synthesize(random.choice(config.SEARCH_PHRASES)),
-                    output_device=config.VOICE_OUTPUT_DEVICE,
-                )
-        except Exception as e:
-            print(f"[skull] Search announcement error: {e}")
+    """Non-blocking spoken 'stand by' before a slow tool call. Called from brain.respond().
 
-
-def _acknowledge() -> None:
-    """Speak an immediate confirmation that the request was heard.
-
-    Fires on every request (before the silent thinking begins), so the user always
-    gets prompt feedback even when the reply itself comes back quickly. Plays
-    blocking under _speech_lock so it finishes before the cogitation loop starts
-    and never overlaps another output stream.
+    Runs on a daemon thread so execute_tool() begins immediately in parallel instead
+    of stalling behind 1.5-2.5 s of filler audio, cancels any pending delayed ack so
+    both fillers never play back-to-back, and skips if an ack just played or the
+    reply itself has already begun streaming.
     """
+    if _turn_reply_started.is_set():
+        return
+    if _active_ack_cancel is not None:
+        _active_ack_cancel.set()
+    if time.monotonic() - _ack_started_at < 1.5:
+        print(f"[skull] Slow tool starting ({', '.join(tool_names)}) — skipping duplicate search filler.")
+        return
+    print(f"[skull] Slow tool starting ({', '.join(tool_names)}) — announcing.")
+    wav = random.choice(_search_wavs) if _search_wavs else None
+
+    def _play_search() -> None:
+        if _turn_reply_started.is_set():
+            return
+        with _speech_lock:
+            if _turn_reply_started.is_set():
+                return
+            try:
+                clip = wav if wav is not None else tts.synthesize(random.choice(config.SEARCH_PHRASES))
+                if _turn_reply_started.is_set():
+                    return
+                audio.play_wav_bytes(clip, output_device=config.VOICE_OUTPUT_DEVICE)
+            except Exception as e:
+                print(f"[skull] Search announcement error: {e}")
+
+    threading.Thread(target=_play_search, daemon=True, name="search-announce").start()
+
+
+_ACK_DELAY_SECS = 0.35
+
+
+def _acknowledge(cancel: threading.Event | None = None) -> None:
+    """Speak a confirmation if the reply hasn't already begun within _ACK_DELAY_SECS.
+
+    Waiting briefly lets fast replies skip the filler altogether instead of imposing
+    a 1.2-2.0 s floor, and re-checking `cancel` inside `_speech_lock` guarantees an
+    acknowledgement can never wedge itself between sentence 1 and sentence 2 of a
+    streamed reply.
+    """
+    global _ack_started_at
+    if cancel is not None and cancel.wait(timeout=_ACK_DELAY_SECS):
+        return
     with _speech_lock:
+        if cancel is not None and cancel.is_set():
+            return
         try:
             wav = random.choice(_ack_wavs) if _ack_wavs else tts.synthesize(random.choice(config.ACK_PHRASES))
+            if cancel is not None and cancel.is_set():
+                return
+            _ack_started_at = time.monotonic()
             audio.play_wav_bytes(wav, output_device=config.VOICE_OUTPUT_DEVICE)
         except Exception as e:
             print(f"[skull] Acknowledgement error: {e}")
@@ -1467,6 +1550,7 @@ class _Turn:
     on_wake: object
     skip_wake_word: bool = False
     skip_ack: bool = False
+    woke_on_barge: bool = False
     briefing_awaiting: bool = False
     pending_maintenance: tuple | None = None   # (action, arg, expires_at)
     from_web: bool = False
@@ -1506,6 +1590,7 @@ def _say(turn: _Turn, text: str) -> bool:
         if _speak_interruptible(tts.synthesize(text), turn.on_wake,
                                 suppress_barge_in=_wake_word_guard(text)):
             turn.skip_wake_word = True
+            turn.woke_on_barge = True
             return True
     except Exception as e:
         print(f"[skull] Speech error: {e}")
@@ -2113,7 +2198,7 @@ def main():
     def _on_wifi(status: dict) -> bool:
         return bool(status.get("connected")) and not status.get("is_ap")
 
-    wifi_status = wifi_provisioner.get_status()
+    wifi_status = wifi_provisioner.get_status(force=True)
     if config.is_configured() and not _on_wifi(wifi_status):
         # A configured unit without Wi-Fi: drop any leftover hotspot and give
         # NetworkManager a minute to reconnect (slow router, brief outage) before
@@ -2123,8 +2208,9 @@ def main():
         print("[skull] Configured but not on Wi-Fi — waiting for the network to come up...")
         deadline = time.time() + 60.0
         while time.time() < deadline and not _on_wifi(wifi_status):
+            watchdog.beat()
             time.sleep(2.0)
-            wifi_status = wifi_provisioner.get_status()
+            wifi_status = wifi_provisioner.get_status(force=True)
 
     if not config.is_configured() or not _on_wifi(wifi_status):
         print("[skull] Appliance is unconfigured or has no Wi-Fi — raising setup hotspot AP...")
@@ -2135,8 +2221,9 @@ def main():
         # configured unit left this loop at once and ran with the hotspot still up,
         # so it had no internet until someone intervened by hand.
         while not config.is_configured() or not _on_wifi(wifi_status):
+            watchdog.beat()
             time.sleep(1.0)
-            wifi_status = wifi_provisioner.get_status()
+            wifi_status = wifi_provisioner.get_status(force=True)
         stop_setup_repeater()
         wifi_provisioner.stop_hotspot()
         print("[skull] Setup completed and network connected — proceeding to active operating mode.")
@@ -2162,6 +2249,7 @@ def main():
 
     skip_wake_word = False
     skip_ack = False
+    woke_on_barge = False
     _IDLE_MIN, _IDLE_MAX = 5 * 60, 10 * 60  # seconds
 
     is_answering_question = False
@@ -2178,8 +2266,10 @@ def main():
     while True:
         watchdog.beat()
         try:
-            # Back at idle — undo any music ducking from the previous interaction.
-            spotify_ctrl.restore()
+            # Back at idle — undo any music ducking asynchronously (never when jumping
+            # straight into a barge-in or auto-listen follow-up where music stays ducked).
+            if not skip_wake_word:
+                run_background_task(spotify_ctrl.restore)
 
             if time.strftime("%Y-%m-%d") != _briefing_day:
                 _briefing_day = time.strftime("%Y-%m-%d")
@@ -2189,14 +2279,13 @@ def main():
             if not skip_wake_word:
                 set_speech_active(False)
 
-            # Immediate feedback the moment the wake word fires: dip music, ping, light
-            # the eyes. Defined once per loop so every speech path — replies and the
-            # unprompted observations/utterances below — can hand it to the barge-in listener.
+            # Immediate feedback the moment the wake word fires: flash the eyes right
+            # away, dip music asynchronously, and play the wake ping without HTTP lag.
             def on_wake():
                 set_speech_active(True)
-                spotify_ctrl.duck()  # dip any playing music for the whole interaction
-                sfx.play_blocking("wake_ping", config.VOICE_OUTPUT_DEVICE)
                 eyes.wake()
+                run_background_task(spotify_ctrl.duck)
+                sfx.play_blocking("wake_ping", config.VOICE_OUTPUT_DEVICE)
 
             ambient_music.register_on_wake_cb(on_wake)
 
@@ -2226,7 +2315,8 @@ def main():
                 try:
                     set_speech_active(True)
                     eyes.on()
-                    _speak_interruptible(tts.synthesize(_maintenance_prompt(_req_action, _req_arg)), on_wake)
+                    if _speak_interruptible(tts.synthesize(_maintenance_prompt(_req_action, _req_arg)), on_wake):
+                        woke_on_barge = True
                 except Exception:
                     set_speech_active(False)
                 skip_wake_word = True
@@ -2248,6 +2338,7 @@ def main():
                         # The wake word cut in: stop announcing and listen. The rest go
                         # back on the queue rather than being spoken over the command.
                         skip_wake_word = True
+                        woke_on_barge = True
                         announcements.requeue(_queued[_i + 1:])
                         break
 
@@ -2264,7 +2355,8 @@ def main():
                         brain.record_assistant_turn(offer_text)
                         offer_wav = tts.synthesize(offer_text)
                         eyes.on()
-                        _speak_interruptible(offer_wav, on_wake)
+                        if _speak_interruptible(offer_wav, on_wake):
+                            woke_on_barge = True
                         skip_wake_word = True  # listen immediately for yes/no
                         skip_ack = True  # suppress the normal wake ack for this response
                     except Exception as e:
@@ -2303,8 +2395,11 @@ def main():
             if not run_brain:
                 if skip_wake_word:
                     skip_wake_word = False
+                    already_woke = woke_on_barge
+                    woke_on_barge = False
                     wake_word.clear_last_wake_audio()
-                    on_wake()
+                    if not already_woke:
+                        on_wake()
                     if skip_ack:
                         is_answering_question = True
                         skip_ack = False
@@ -2312,32 +2407,8 @@ def main():
                         play_ack_sound = False
                     else:
                         is_answering_question = False
-                        if config.PERSONALITY.get("eye_animation") == "dog":
-                            ack = random.choice([
-                                "Woof?",
-                                "Bark!",
-                                "Ready to play!",
-                                "I'm here!",
-                                "What is it, buddy?",
-                                "Did someone say Jax?",
-                            ])
-                        else:
-                            ack = random.choice([
-                                "Ah, yes?",
-                                "Speak.",
-                                "Yes?",
-                                "Proceed.",
-                                "Command me.",
-                                "Why must you interrupt me?",
-                                f"Again you interrupt {config.SKULL_NAME}?",
-                                "This had better be important.",
-                                "Insufferable. What is it?",
-                            ])
-                        _barge_wav = None
-                        try:
-                            _barge_wav = tts.synthesize(ack)
-                        except Exception:
-                            pass
+                        # Use pre-cached barge-in phrases only — never block barge-in on live TTS.
+                        _barge_wav = random.choice(_barge_wavs) if _barge_wavs else None
                         play_ack_sound = True
                 else:
                     is_answering_question = False
@@ -2409,6 +2480,7 @@ def main():
                         if utterance and _deliver(announcements.Announcement(
                                 priority=announcements.OBSERVATION, text=utterance, source="idle"), on_wake):
                             skip_wake_word = True
+                            woke_on_barge = True
                         continue  # back to listening without going through record/transcribe
 
                     elif not detected and _morning_briefing_offer_pending.is_set():
@@ -2458,12 +2530,19 @@ def main():
                 _rec_exc: list = [None]
                 _rec_done = threading.Event()
 
-                # Answering a question allows for a longer reply window (30s max), a more
-                # patient wait for the answer to start (4.5s), and longer pauses within it
-                # so numbers and codes can be dictated.
+                # Answering an open question or 4-digit eye-code prompt allows longer pauses
+                # within the reply (1.5s); quick yes/no confirmations keep the snappy default.
+                _is_yesno_followup = bool(
+                    _briefing_awaiting_response
+                    or (_pending_maintenance is not None and _pending_maintenance[0] not in _EYE_CODE_ACTIONS)
+                )
                 rec_secs = 30 if is_answering_question else config.RECORD_SECONDS
                 silence_dur = 4.5 if is_answering_question else config.SILENCE_DURATION
-                end_silence = max(config.VAD_END_SILENCE, 1.5) if is_answering_question else config.VAD_END_SILENCE
+                end_silence = (
+                    max(config.VAD_END_SILENCE, 1.5)
+                    if (is_answering_question and not _is_yesno_followup)
+                    else config.VAD_END_SILENCE
+                )
                 _vad = vad.load() if config.VAD_ENABLED else None
 
                 def _do_record():
@@ -2644,32 +2723,43 @@ def main():
             eyes.set_confirming(_pending_maintenance[2] if _pending_maintenance else None)
             skip_wake_word = skip_wake_word or turn.skip_wake_word
             skip_ack = skip_ack or turn.skip_ack
+            woke_on_barge = woke_on_barge or turn.woke_on_barge
             if handled:
                 continue
 
             # ── 4. Generate response ───────────────────────────────────────────────
-            # Acknowledge the request immediately (unless a hymn is requested, where
-            # silence is preferred), then think.
+            # Delayed, cancellable acknowledgement (skipped for hymn requests and fast
+            # replies whose first sentence arrives within _ACK_DELAY_SECS).
             _HYMN_TRIGGERS = ("hymn", "hymnos", "sacred music", "sacred chant", "play a hymn", "play hymn", "sing a hymn")
             _is_hymn_req = any(tr in user_text.lower() for tr in _HYMN_TRIGGERS)
 
-            if not _is_hymn_req:
-                # On its own thread: the model starts working while the clip plays,
-                # and _speech_lock keeps the streamed reply from overlapping it.
-                threading.Thread(target=_acknowledge, daemon=True).start()
+            global _active_ack_cancel
+            _turn_reply_started.clear()
+            _cancel_ack = threading.Event()
+            _active_ack_cancel = _cancel_ack
+            _cancel_cog = threading.Event()
+            if _is_hymn_req:
+                _cancel_ack.set()
+                _cancel_cog.set()  # suppress cogitation thinking phrases for hymn requests
+            else:
+                # On its own thread: the model starts working immediately, and if the
+                # first sentence finishes within _ACK_DELAY_SECS we skip the filler.
+                threading.Thread(target=_acknowledge, args=(_cancel_ack,), daemon=True).start()
 
             print("[skull] Consulting the Machine God...")
             display.think()  # spin the cog while the brain cogitates
             eyes.think()     # and ping-pong the eyes
-            _cancel_cog = threading.Event()
-            if _is_hymn_req:
-                _cancel_cog.set()  # suppress cogitation thinking phrases for hymn requests
             cog_thread = threading.Thread(target=_cogitation_loop, args=(_cancel_cog,), daemon=True)
             cog_thread.start()
 
+            def _on_first_clip() -> None:
+                _turn_reply_started.set()
+                _cancel_ack.set()
+                _cancel_cog.set()
+
             # The reply is spoken sentence by sentence as the model streams it; the
-            # first clip also ends the thinking phrases.
-            _streamer = _ReplyStreamer(on_wake, on_first_clip=_cancel_cog.set)
+            # first clip cancels any pending acknowledgement, search filler, and cogitation.
+            _streamer = _ReplyStreamer(on_wake, on_first_clip=_on_first_clip)
             _brain_failed = False
             try:
                 reply, spotify_cmds = brain.respond(user_text, speaker_name=speaker_name, on_tool_use=_announce_search,
@@ -2681,6 +2771,9 @@ def main():
                 _streamer.cancel()
             finally:
                 _streamer.end_of_text()
+                _turn_reply_started.set()
+                _cancel_ack.set()
+                _active_ack_cancel = None
                 _cancel_cog.set()
                 cog_thread.join()
 
@@ -2694,7 +2787,9 @@ def main():
                     _err_line = "My cogitators falter, Master. The noosphere does not answer. Ask again."
                 try:
                     eyes.on()
-                    _speak_interruptible(tts.synthesize(_err_line), on_wake)
+                    if _speak_interruptible(tts.synthesize(_err_line), on_wake):
+                        skip_wake_word = True
+                        woke_on_barge = True
                 except Exception:
                     eyes.off()
                 continue
@@ -2808,7 +2903,9 @@ def main():
                 if interrupted or has_question:
                     # Wake word already heard or question asked; go straight to recording next iteration.
                     skip_wake_word = True
-                    if not interrupted and has_question:
+                    if interrupted:
+                        woke_on_barge = True
+                    elif has_question:
                         print("[skull] Question detected in reply — auto-listening enabled.")
                         skip_ack = True
             finally:
@@ -2830,6 +2927,8 @@ def main():
                         offer_wav = tts.synthesize(offer_text)
                         eyes.on()
                         interrupted = _speak_interruptible(offer_wav, on_wake)
+                        if interrupted:
+                            woke_on_barge = True
                         skip_wake_word = True  # listen immediately for yes/no
                         skip_ack = True  # suppress the normal wake ack for this response
                     except Exception as e:
@@ -2848,7 +2947,8 @@ def main():
                 try:
                     set_speech_active(True)
                     eyes.on()
-                    _speak_interruptible(tts.synthesize(_maintenance_prompt(_req_action, _req_arg)), on_wake)
+                    if _speak_interruptible(tts.synthesize(_maintenance_prompt(_req_action, _req_arg)), on_wake):
+                        woke_on_barge = True
                 except Exception:
                     set_speech_active(False)
                 skip_wake_word = True  # listen straight away for the yes/no or 4-digit eye code
@@ -2863,6 +2963,7 @@ def main():
             traceback.print_exc()
             skip_wake_word = False
             skip_ack = False
+            woke_on_barge = False
             _briefing_awaiting_response = False
             _pending_maintenance = None
             try:

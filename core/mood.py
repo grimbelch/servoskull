@@ -94,13 +94,31 @@ MOODS: dict[str, dict] = {
 
 _MOOD_NAMES = list(MOODS.keys())
 _DEFAULT = "DUTIFUL"
-_state_lock = threading.Lock()
+_state_lock = threading.RLock()
+_cache: dict | None = None
+_cache_db_path: str | None = None
+
 
 def _get_state() -> dict:
-    return db.kv_get("mood_state", {"mood": _DEFAULT, "set_at": 0.0})
+    global _cache, _cache_db_path
+    cur_path = str(db._DB_PATH)
+    with _state_lock:
+        if _cache is not None and _cache_db_path == cur_path:
+            return dict(_cache)
+        state = db.kv_get("mood_state", {"mood": _DEFAULT, "set_at": 0.0})
+        if not isinstance(state, dict):
+            state = {"mood": _DEFAULT, "set_at": 0.0}
+        _cache = dict(state)
+        _cache_db_path = cur_path
+        return dict(state)
+
 
 def _save_state(state: dict) -> None:
-    db.kv_set("mood_state", state)
+    global _cache, _cache_db_path
+    with _state_lock:
+        db.kv_set("mood_state", state)
+        _cache = dict(state)
+        _cache_db_path = str(db._DB_PATH)
 
 # ── Public API ─────────────────────────────────────────────────────────────────
 

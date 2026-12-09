@@ -174,15 +174,27 @@ def _queue_warning(text: str) -> None:
     announcements.announce(text, priority=announcements.SAFETY, source="power", ping="negative", bypass_silent=True)
 
 
+_VOLTS_REFRESH_SECS = 60.0
+
+
 def _power_monitor() -> None:
     global _last_power_warn
     from core import quiet
     was_low = False
+    last_volts_at = 0.0
+    last_volts: float | None = None
     while True:
         flags = _read_throttled()
         if flags is not None:
-            volts = _read_5v()
             low = bool(flags & _UNDERVOLT_NOW)
+            now = time.monotonic()
+            # Only fork `vcgencmd pmic_read_adc` during active under-voltage or every 60s.
+            if low or last_volts_at == 0.0 or (now - last_volts_at) >= _VOLTS_REFRESH_SECS:
+                volts = _read_5v()
+                last_volts = volts
+                last_volts_at = now
+            else:
+                volts = last_volts
             with _power_lock:
                 s = _power_state
                 s["available"] = True
@@ -198,7 +210,6 @@ def _power_monitor() -> None:
                 v = f" (5V input {volts:.2f} V)" if volts is not None else ""
                 print(f"[power] WARNING: under-voltage detected{v}, flags=0x{flags:x}. "
                       f"The power supply cannot keep up; brown-outs crash the Pi and corrupt files.")
-                now = time.monotonic()
                 if (now - _last_power_warn) >= config.POWER_WARN_COOLDOWN and not quiet.is_in_sleep_hours():
                     _queue_warning(_power_phrase())
                     _last_power_warn = now

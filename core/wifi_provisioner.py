@@ -6,6 +6,17 @@ import time
 import threading
 
 _wifi_lock = threading.Lock()
+_status_cache_lock = threading.Lock()
+_status_cache: dict | None = None
+_status_cache_at: float = 0.0
+_STATUS_TTL_SECS = 20.0
+
+
+def _invalidate_status_cache() -> None:
+    global _status_cache, _status_cache_at
+    with _status_cache_lock:
+        _status_cache = None
+        _status_cache_at = 0.0
 
 SETUP_SSID = "Omega-7-Setup"
 # Profiles this module creates are prefixed, so it only ever deletes its own.
@@ -25,8 +36,19 @@ def _new_hotspot_password() -> str:
     return f"{raw[:5]}-{raw[5:]}"
 
 
-def get_status() -> dict:
-    """Return current Wi-Fi interface status, SSID, IP address, and AP mode state."""
+def get_status(force: bool = False) -> dict:
+    """Return current Wi-Fi interface status, SSID, IP address, and AP mode state.
+
+    Cached for _STATUS_TTL_SECS (20 s) to avoid spawning nmcli + ip subprocesses on
+    every web dashboard poll; pass force=True during boot/setup reconnect loops.
+    """
+    global _status_cache, _status_cache_at
+    now = time.monotonic()
+    if not force:
+        with _status_cache_lock:
+            if _status_cache is not None and (now - _status_cache_at) < _STATUS_TTL_SECS:
+                return dict(_status_cache)
+
     res = {
         "connected": False,
         "ssid": None,
@@ -66,6 +88,9 @@ def get_status() -> dict:
     except Exception as e:
         print(f"[wifi] Error fetching status: {e}")
 
+    with _status_cache_lock:
+        _status_cache = dict(res)
+        _status_cache_at = time.monotonic()
     return res
 
 
@@ -163,6 +188,8 @@ def connect_network(ssid: str, password: str | None = None) -> tuple[bool, str]:
         return False, f"Connection to '{ssid}' timed out."
     except Exception as e:
         return False, f"Connection error: {e}"
+    finally:
+        _invalidate_status_cache()
 
 
 def start_hotspot(ssid: str = SETUP_SSID, password: str | None = None) -> tuple[bool, str]:
@@ -186,6 +213,8 @@ def start_hotspot(ssid: str = SETUP_SSID, password: str | None = None) -> tuple[
             return False, f"Failed to start hotspot: {err}"
     except Exception as e:
         return False, f"Hotspot error: {e}"
+    finally:
+        _invalidate_status_cache()
 
 
 def stop_hotspot() -> tuple[bool, str]:
@@ -196,3 +225,5 @@ def stop_hotspot() -> tuple[bool, str]:
         return True, "Hotspot stopped."
     except Exception as e:
         return False, f"Error stopping hotspot: {e}"
+    finally:
+        _invalidate_status_cache()

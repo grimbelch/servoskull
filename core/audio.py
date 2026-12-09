@@ -310,12 +310,14 @@ def record(seconds: float, device_index: int = -1, silence_threshold: int = 180,
 
     chunks: list = []
     chunks_lock = threading.Lock()
+    data_ready = threading.Event()
     captured = [0]
 
     def _cb(indata, frames, time_info, status):
         with chunks_lock:
             chunks.append(indata.copy())
             captured[0] += frames
+        data_ready.set()
 
     def _collected() -> np.ndarray:
         with chunks_lock:
@@ -353,10 +355,21 @@ def record(seconds: float, device_index: int = -1, silence_threshold: int = 180,
     t_start = time.monotonic()
     hard_deadline = t_start + seconds + 5.0  # wall-clock safety net; never hangs
     silent_chunks = 0
+    vad_chunks_seen = 0
+    vad_chunk_secs = 512.0 / 16000.0  # 32 ms per Silero VAD chunk
+    # Batch ~96 ms (3 Silero chunks) before resampling/streaming so resample_pcm
+    # edge transients stay rare (~10/s instead of ~47/s) while keeping EOS lag < 100 ms.
+    min_vad_frames = max(1, int(round(native * (3 * vad_chunk_secs))))
+    vad_pending: list[np.ndarray] = []
+    vad_pending_frames = 0
     stream.start()
     try:
         while True:
-            time.sleep(ANALYSIS_SECS)
+            if end_of_speech is not None:
+                data_ready.wait(timeout=0.064)
+                data_ready.clear()
+            else:
+                time.sleep(ANALYSIS_SECS)
             watchdog.beat()
             now = time.monotonic()
             if captured[0] >= max_frames:
@@ -365,20 +378,45 @@ def record(seconds: float, device_index: int = -1, silence_threshold: int = 180,
                 print("[audio] Recording timed out — stopping")
                 break
             new = _new_samples()
+            if end_of_speech is not None:
+                if not len(new):
+                    continue
+                vad_pending.append(new)
+                vad_pending_frames += len(new)
+                if vad_pending_frames < min_vad_frames:
+                    continue
+                batch = np.concatenate(vad_pending) if len(vad_pending) > 1 else vad_pending[0]
+                vad_pending.clear()
+                vad_pending_frames = 0
+                if on_audio is not None:
+                    try:
+                        on_audio(batch.tobytes(), native)
+                    except Exception as e:
+                        print(f"[audio] on_audio error: {e}")
+                from core import config as _cfg
+                pcm16 = np.frombuffer(resample_pcm(batch.tobytes(), native, 16000)[0], dtype=np.int16)
+                if hasattr(vad, "feed_chunks"):
+                    probs = vad.feed_chunks(pcm16)
+                else:
+                    probs = [vad.feed(pcm16)]
+                stopped = False
+                for prob in probs:
+                    vad_chunks_seen += 1
+                    chunk_t = vad_chunks_seen * vad_chunk_secs
+                    if _cfg.AUDIO_DEBUG:
+                        print(f"[audio] vad={prob:.2f} t={chunk_t:.2f}s")
+                    if end_of_speech.update(prob, chunk_t):
+                        print("[audio] end of speech" if end_of_speech.started else "[audio] no speech heard — stopping")
+                        stopped = True
+                        break
+                if stopped:
+                    break
+                continue
             if on_audio is not None and len(new):
                 try:
                     on_audio(new.tobytes(), native)
                 except Exception as e:
                     print(f"[audio] on_audio error: {e}")
-            if end_of_speech is not None:
-                prob = vad.feed(np.frombuffer(resample_pcm(new.tobytes(), native, 16000)[0], dtype=np.int16)) if len(new) else 0.0
-                from core import config as _cfg
-                if _cfg.AUDIO_DEBUG:
-                    print(f"[audio] vad={prob:.2f} t={now - t_start:.2f}s")
-                if end_of_speech.update(prob, now - t_start):
-                    print("[audio] end of speech" if end_of_speech.started else "[audio] no speech heard — stopping")
-                    break
-                continue
             if now - t_start < lead_in_secs:
                 continue
             window = _tail(analysis_frames)

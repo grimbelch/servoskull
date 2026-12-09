@@ -29,6 +29,7 @@ except Exception as e:
     print(f"[brain] Could not load personality brain module: {e}")
 
 _history: list[dict] = []
+_history_lock = threading.RLock()
 
 # Tools that hit the network/hardware and can take a noticeable moment. Omega-7
 # speaks a short "stand by" before running any of these so the user gets feedback.
@@ -42,17 +43,20 @@ def last_turn_tools() -> list[str]:
     return _last_turn_tools
 
 
-def _load_history() -> None:
+def _load_history(*, verbose: bool = False) -> None:
     global _history
     # This runs at import. core.main creates the schema one line before it imports
     # brain, but nothing else does -- a test, a game agent or a one-off script that
     # imports brain first used to die on "no such table: history". init_db is
-    # idempotent (CREATE TABLE IF NOT EXISTS, plus migrations that check first).
+    # guarded by a once-per-DB-path flag so reloads are a fast SELECT only.
     db.init_db()
-    _history = db.get_history()
-    print(f"[brain] Restored {len(_history) // 2} conversation turns from history")
+    rows = db.get_history()
+    with _history_lock:
+        _history = rows
+    if verbose:
+        print(f"[brain] Restored {len(rows) // 2} conversation turns from history")
 
-_load_history()
+_load_history(verbose=True)
 
 from core import tools_schema
 
@@ -389,12 +393,9 @@ def get_current_game() -> str:
 
 
 def get_active_tools_for_game(game_name: str) -> list[dict]:
-    """Filter the complete _TOOLS list so that game-specific rule and campaign tools
-    are ONLY exposed to the LLM when their corresponding game is active.
-    This prevents cross-game tool calls (e.g. calling 40k rules while playing WFRP)."""
+    """Filter the complete _TOOLS list so that personality restrictions AND
+    game-specific rule/campaign tools are enforced together."""
     forbidden_tools = set(config.PERSONALITY.get("forbidden_tools", []))
-    if forbidden_tools:
-        return [t for t in _TOOLS if t.get("name") not in forbidden_tools]
 
     g_lower = (game_name or "").lower()
 
@@ -418,8 +419,8 @@ def get_active_tools_for_game(game_name: str) -> list[dict]:
                    "necromunda_actions", "necromunda_territory",
                    "necromunda_subtype", "necromunda_setup",
                    "necromunda_wound", "necromunda_fighter",
-                   "necromunda_gang_variant", "necromunda_roster",
-                   "necromunda_equipment_cost",
+                   "necromunda_gang_variant", "necromunda_gang_rule",
+                   "necromunda_roster", "necromunda_equipment_cost",
                    "roll_necromunda_dice"}
     # roll_epic_dice resolves Epic's firefights and close assaults, which has
     # nothing to do with any other game on the shelf. Like roll_dice it is
@@ -429,7 +430,7 @@ def get_active_tools_for_game(game_name: str) -> list[dict]:
 
     all_game_specific = whfrp_tools | w40k_tools | necro_tools | netepic_tools | netea_tools
 
-    if "fantasy" in g_lower or "whfrp" in g_lower or "warhammer fantasy" in g_lower:
+    if "fantasy" in g_lower or "whfrp" in g_lower or "wfrp" in g_lower or "warhammer fantasy" in g_lower:
         allowed_game_tools = whfrp_tools
     elif "40k" in g_lower or "40,000" in g_lower or "warhammer 40k" in g_lower:
         allowed_game_tools = w40k_tools
@@ -440,11 +441,13 @@ def get_active_tools_for_game(game_name: str) -> list[dict]:
     elif "netea" in g_lower or "armageddon" in g_lower:
         allowed_game_tools = netea_tools
     else:
-        allowed_game_tools = whfrp_tools if "whfrp" in g_lower else w40k_tools
+        allowed_game_tools = w40k_tools
 
     filtered = []
     for t in _TOOLS:
         t_name = t.get("name")
+        if t_name in forbidden_tools:
+            continue
         if t_name in all_game_specific:
             if t_name in allowed_game_tools:
                 filtered.append(t)
@@ -2361,12 +2364,13 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
     # but only while that game is active (the same gate as get_active_tools_for_game);
     # it is ~12 KB that every other turn would otherwise carry.
     _g_lower = (active_game or "").lower()
-    if any(k in _g_lower for k in ("fantasy", "whfrp", "wfrp")):
+    _is_wfrp = any(k in _g_lower for k in ("fantasy", "whfrp", "wfrp"))
+    if _is_wfrp:
         whfrp_prompt = wfrp.get_persona_prompt()
         if whfrp_prompt:
             system = system + "\n\n" + whfrp_prompt
     equip_hint = ""
-    if user_text and any(k in user_text.lower() for k in ["equip", "trapping", "weapon", "armour", "armor", "item", "gear", "carry"]):
+    if _is_wfrp and user_text and any(k in user_text.lower() for k in ["equip", "trapping", "weapon", "armour", "armor", "item", "gear", "carry"]):
         equip_hint = "\n\nCRITICAL DIRECTIVE: The user is asking about character equipment or status. You MUST call whfrp_lookup_character(name='[Character Name]') to read live equipment and weapon details from the SQLite database before responding! DO NOT call warhammer40k_rules or rely on conversation memory."
     try:
         from games.bardstale import agent as _bt_agent
@@ -2376,8 +2380,8 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
     except Exception:
         pass
     system_suffix = (date_ctx + game_ctx + speaker_ctx + equip_hint
-                     + _memory.longterm_prompt(longterm) + _memory.facts_prompt(facts) + _mood.system_addendum()
-                     + _verbosity.system_addendum())
+                     + _memory.longterm_prompt(longterm) + _memory.facts_prompt(facts)
+                     + _mood.system_addendum() + _verbosity.system_addendum())
 
 
     # Record which tools fired so we can reconcile silent mode afterwards.
@@ -2399,10 +2403,14 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
 
     stream_cb = _stream_text if on_text is not None and not _HYMN_INTENT_RE.search(user_text or "") else None
 
+    with _history_lock:
+        history_snap = list(_history)
+
     raw = _llm.run_conversation(
         system=system,
         system_suffix=system_suffix,
-        history=_history,
+        long_cache=True,
+        history=history_snap,
         user_text=formatted_user_text,
         tools=get_active_tools_for_game(active_game),
         execute_tool=_exec,
@@ -2479,19 +2487,20 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
 
 
     # Store only the clean conversational turns in history
-    db.append_history("user", formatted_user_text)
-    # Never store an empty turn: the Messages API rejects it, which would break
-    # every later request. Music- or hymn-only replies are noted instead.
-    history_text = spoken
-    if not history_text.strip():
-        if tool_results.get("play_ambient_hymn", "").startswith("[SUCCESS]"):
-            history_text = "(played a sacred hymn)"
-        elif cmds:
-            history_text = "(carried out the music command)"
-        else:
-            history_text = db.EMPTY_TURN_NOTE
-    db.append_history("assistant", history_text)
-    _load_history()
+    with _history_lock:
+        db.append_history("user", formatted_user_text)
+        # Never store an empty turn: the Messages API rejects it, which would break
+        # every later request. Music- or hymn-only replies are noted instead.
+        history_text = spoken
+        if not history_text.strip():
+            if tool_results.get("play_ambient_hymn", "").startswith("[SUCCESS]"):
+                history_text = "(played a sacred hymn)"
+            elif cmds:
+                history_text = "(carried out the music command)"
+            else:
+                history_text = db.EMPTY_TURN_NOTE
+        db.append_history("assistant", history_text)
+        _load_history()
 
     # Extract and persist any memorable facts in the background (with speaker attribution)
     _memory.store_in_background(
@@ -2506,8 +2515,9 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
 
 def record_assistant_turn(text: str) -> None:
     """Record an assistant message (e.g. proactive briefing offer) to history."""
-    db.append_history("assistant", text)
-    _load_history()
+    with _history_lock:
+        db.append_history("assistant", text)
+        _load_history()
 
 
 def get_history() -> list[dict]:
@@ -2516,8 +2526,9 @@ def get_history() -> list[dict]:
 
 
 def reset() -> None:
-    db.clear_history()
-    _load_history()
+    with _history_lock:
+        db.clear_history()
+        _load_history()
     try:
         from core import web
         web.clear_vox_logs()

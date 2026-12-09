@@ -1,6 +1,7 @@
 import io
 import re
 import sys
+import threading
 import time
 import wave
 import subprocess
@@ -134,6 +135,7 @@ def _synthesize_elevenlabs(text: str) -> bytes:
 # ── Piper (local, free) ────────────────────────────────────────────────────────
 
 _piper_voice = None
+_piper_lock = threading.Lock()
 
 def _get_piper_voice():
     global _piper_voice
@@ -145,11 +147,12 @@ def _get_piper_voice():
 def _synthesize_piper(text: str) -> bytes:
     import wave as _wave
     text = _preprocess_text(text)
-    voice = _get_piper_voice()
-    buf = io.BytesIO()
-    with _wave.open(buf, "wb") as wf:
-        voice.synthesize_wav(text, wf)
-    return buf.getvalue()
+    with _piper_lock:
+        voice = _get_piper_voice()
+        buf = io.BytesIO()
+        with _wave.open(buf, "wb") as wf:
+            voice.synthesize_wav(text, wf)
+        return buf.getvalue()
 
 
 def synthesize_piper(text: str) -> bytes:

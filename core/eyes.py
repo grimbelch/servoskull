@@ -126,17 +126,27 @@ def frame(now: float | None = None) -> es.Frame:
             links=list(_links), tasks=list(_tasks), scale=_scale, calm=_calm, fade=fade)
 
 
+_PIO_REFRESH_SECS = 2.0
+
+
 def _frame_loop() -> None:
+    last_sent: bytes | None = None
+    last_write_at = 0.0
     while not _stop.is_set():
-        left, right = es.resolve(frame())
+        f = frame()
+        left, right = es.resolve(f)
         n = len(_order)
         for i in range(_count):
             _buf[i * n:(i + 1) * n] = pixel_bytes(left if i == 0 else right, _order)
-        try:
-            neopixel_write(_gpio, bytes(_buf))
-        except Exception:
-            pass
-        if _stop.wait(1 / 50):
+        payload = bytes(_buf)
+        if payload != last_sent or (f.now - last_write_at) >= _PIO_REFRESH_SECS:
+            try:
+                neopixel_write(_gpio, payload)
+                last_sent = payload
+                last_write_at = f.now
+            except Exception:
+                pass
+        if _stop.wait(1 / 10 if (f.calm and not f.activity) else 1 / 50):
             break
 
 
@@ -165,16 +175,21 @@ def think(active: bool = True) -> None:
 
 def on() -> None:
     """About to speak: full brightness until the voice's amplitude arrives."""
-    global _amplitude
-    _amplitude = 1.0
-    _set_activity("speaking")
+    global _amplitude, _activity, _activity_since
+    with _lock:
+        _amplitude = 1.0
+        if _activity != "speaking":
+            _activity, _activity_since = "speaking", time.monotonic()
 
 
 def set_amplitude(amp: float) -> None:
     """Follow a normalized speech amplitude (0-1) while speaking."""
-    global _amplitude
-    _amplitude = 0.2 + 0.8 * min(1.0, amp * 5.0)
-    _set_activity("speaking")
+    global _amplitude, _activity, _activity_since
+    val = 0.2 + 0.8 * min(1.0, amp * 5.0)
+    with _lock:
+        _amplitude = val
+        if _activity != "speaking":
+            _activity, _activity_since = "speaking", time.monotonic()
 
 
 def off() -> None:
@@ -185,13 +200,17 @@ def off() -> None:
 def set_mood_colour(rgb: tuple[int, int, int]) -> None:
     """The colour activity is drawn in: the display's iris colour for the mood."""
     global _mood_rgb
-    _mood_rgb = tuple(max(0, min(255, int(c))) for c in rgb[:3])
+    clamped = tuple(max(0, min(255, int(c))) for c in rgb[:3])
+    with _lock:
+        _mood_rgb = clamped
 
 
 def set_confirming(until: float | None) -> None:
     """Waiting for a spoken yes/no until time.time() reaches `until` (None: not)."""
     global _confirm_until
-    _confirm_until = 0.0 if until is None else time.monotonic() + max(0.0, until - time.time())
+    val = 0.0 if until is None else time.monotonic() + max(0.0, until - time.time())
+    with _lock:
+        _confirm_until = val
 
 
 # ── Status (core/eye_watch.py) ─────────────────────────────────────────────────

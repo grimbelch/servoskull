@@ -12,6 +12,7 @@ Enable with DISPLAY_ENABLED=true in .env. Wiring lives in config.py.
 """
 
 from __future__ import annotations
+import functools
 import json
 import math
 import random
@@ -323,6 +324,7 @@ try:
 except ImportError:
     pass
 
+@functools.lru_cache(maxsize=32)
 def _get_font(size: int, bold: bool = True):
     font_paths = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -445,6 +447,7 @@ _current_frame_image = None
 _current_frame_seq = 0          # bumped on every blit
 _frame_jpeg_cache = (-1, None)  # (seq, jpeg bytes) — one encode shared by all web viewers
 _frame_lock = threading.Lock()   # guards the in-memory frame (shared with the web mirror)
+_frame_cond = threading.Condition(_frame_lock)
 _spi_lock = threading.Lock()     # serialises panel I/O; held for the SPI transfer only
 _last_blit_key = None            # key of the static frame last sent to the panel, else None
 _writebytes2_ok = True           # cleared if spidev's buffer API is missing or fails
@@ -483,9 +486,10 @@ def _blit(img, key=None) -> None:
     global _current_frame_image, _current_frame_seq, _last_blit_key
     _last_blit_key = None  # set once this frame is actually on the panel
 
-    with _frame_lock:
+    with _frame_cond:
         _current_frame_image = img.copy()
         _current_frame_seq += 1
+        _frame_cond.notify_all()
 
     if not _available or _spi is None:
         _last_blit_key = key
@@ -493,7 +497,7 @@ def _blit(img, key=None) -> None:
 
     if config.DISPLAY_FINE_ROTATION != 0.0:
         # PIL rotate is counter-clockwise. Pass -angle to rotate clockwise.
-        img = img.rotate(-config.DISPLAY_FINE_ROTATION, resample=Image.BICUBIC)
+        img = img.rotate(-config.DISPLAY_FINE_ROTATION, resample=Image.BILINEAR)
     if img.mode != "RGB":
         img = to_rgb(img)
     arr = np.asarray(img, dtype=np.uint16)
@@ -2405,6 +2409,8 @@ def cleanup() -> None:
     global _available
     _stop.set()
     _wake_event.set()
+    with _frame_cond:
+        _frame_cond.notify_all()
     if _render_thread is not None:
         _render_thread.join(timeout=1.0)
     if not _available:
@@ -2491,3 +2497,27 @@ def get_ocular_frame_bytes() -> bytes | None:
         except Exception as e:
             print(f"[display] Failed to get ocular frame bytes: {e}")
             return None
+
+
+def wait_for_ocular_frame(last_seq: int, timeout: float = 1.0) -> tuple[int, bytes | None]:
+    """Block until a frame newer than `last_seq` is blitted (or `timeout` expires),
+    then return `(seq, jpeg_bytes)`. Shares the cached JPEG across all viewers."""
+    global _frame_jpeg_cache
+    with _frame_cond:
+        if (_current_frame_seq == last_seq or _current_frame_image is None) and not _stop.is_set():
+            _frame_cond.wait(timeout=timeout)
+        if _current_frame_image is None:
+            return _current_frame_seq, None
+        seq, cached = _frame_jpeg_cache
+        if seq == _current_frame_seq and cached is not None:
+            return _current_frame_seq, cached
+        try:
+            import io
+            buf = io.BytesIO()
+            _current_frame_image.save(buf, format="JPEG", quality=70)
+            data = buf.getvalue()
+            _frame_jpeg_cache = (_current_frame_seq, data)
+            return _current_frame_seq, data
+        except Exception as e:
+            print(f"[display] Failed to get ocular frame bytes: {e}")
+            return _current_frame_seq, None

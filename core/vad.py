@@ -58,12 +58,11 @@ class SileroVAD:
             return x.astype(np.float32) / 32768.0
         return x.astype(np.float32)
 
-    def feed(self, samples_16k) -> float:
-        """Score new 16 kHz mono audio (int16 or float in [-1, 1]); returns the highest
-        speech probability among the complete 32 ms chunks it contained (0.0 if
-        fewer than 512 new samples have accumulated)."""
+    def feed_chunks(self, samples_16k) -> list[float]:
+        """Score new 16 kHz mono audio (int16 or float in [-1, 1]) and return the
+        probability of each complete 32 ms chunk in order."""
         x = self._to_float32(samples_16k)
-        best = 0.0
+        probs: list[float] = []
         with self._lock:
             buf = np.concatenate([self._pending, x]) if len(self._pending) else x
             n = len(buf) // CHUNK
@@ -73,9 +72,16 @@ class SileroVAD:
                 x_in = np.concatenate([self._context, chunk]).reshape(1, CONTEXT + CHUNK)
                 out, self._state = self._session.run(None, {"input": x_in, "state": self._state, "sr": self._sr})
                 self._context = chunk[-CONTEXT:]
-                best = max(best, float(out[0][0]))
+                probs.append(float(out[0][0]))
             self._pending = buf[n * CHUNK:]
-        return best
+        return probs
+
+    def feed(self, samples_16k) -> float:
+        """Score new 16 kHz mono audio (int16 or float in [-1, 1]); returns the highest
+        speech probability among the complete 32 ms chunks it contained (0.0 if
+        fewer than 512 new samples have accumulated)."""
+        probs = self.feed_chunks(samples_16k)
+        return max(probs) if probs else 0.0
 
     def chunk_probabilities(self, samples_16k) -> np.ndarray:
         """Score a complete 16 kHz utterance statelessly and return per-32 ms probabilities.

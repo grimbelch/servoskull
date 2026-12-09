@@ -7,22 +7,57 @@ from typing import Optional
 from core import config
 
 _DB_PATH = config.USER_DATA_DIR / "state.db"
-# Use a thread-local storage for connections since sqlite connections can't be shared across threads by default.
+# Use thread-local storage for connections since sqlite connections can't be shared across threads.
 _local = threading.local()
+_init_lock = threading.Lock()
+_initialized_path: str | None = None
+
 
 def _get_conn():
-    if not hasattr(_local, "conn"):
-        # check_same_thread=False is okay here because we enforce thread-locality or it's just simpler
-        # but since we use threading.local, it's inherently thread-safe per thread.
-        # However, to avoid issues, we can just let each thread have its own connection.
-        _local.conn = sqlite3.connect(str(_DB_PATH), check_same_thread=False)
-        _local.conn.row_factory = sqlite3.Row
-        # WAL mode is better for concurrency
-        _local.conn.execute("PRAGMA journal_mode=WAL")
-        # With WAL, NORMAL stays consistent after power loss (at worst the last
-        # commits roll back) and avoids an fsync on every commit.
-        _local.conn.execute("PRAGMA synchronous=NORMAL")
-    return _local.conn
+    want = str(_DB_PATH)
+    conn = getattr(_local, "conn", None)
+    if conn is not None and getattr(_local, "db_path", None) != want:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        conn = None
+        _local.conn = None
+    if conn is None:
+        conn = sqlite3.connect(want, timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000")
+        # With WAL (enabled persistently once in init_db), NORMAL stays consistent
+        # after power loss and avoids an fsync on every commit.
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        _local.conn = conn
+        _local.db_path = want
+    return conn
+
+
+def close_thread_conn() -> None:
+    """Close the calling thread's SQLite connection (if any)."""
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _local.conn = None
+        _local.db_path = None
+
+
+def checkpoint(mode: str = "TRUNCATE") -> None:
+    """Force a WAL checkpoint (e.g. during clean shutdown) to keep state.db-wal bounded."""
+    if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+        mode = "PASSIVE"
+    try:
+        conn = _get_conn()
+        conn.execute(f"PRAGMA wal_checkpoint({mode})")
+    except Exception as e:
+        print(f"[db] WAL checkpoint ({mode}) skipped: {e}")
+
 
 def _current_personality(personality: Optional[str] = None) -> str:
     if personality:
@@ -30,51 +65,62 @@ def _current_personality(personality: Optional[str] = None) -> str:
     return config.get_personality_key()
 
 
-def init_db():
-    conn = _get_conn()
-    with conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                personality TEXT NOT NULL DEFAULT 'omega7',
-                role TEXT NOT NULL,
-                content TEXT NOT NULL
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS memory_facts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                personality TEXT NOT NULL DEFAULT 'omega7',
-                fact TEXT NOT NULL,
-                is_longterm BOOLEAN NOT NULL DEFAULT 0,
-                UNIQUE(personality, fact, is_longterm)
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS reminders (
-                id TEXT PRIMARY KEY,
-                message TEXT NOT NULL,
-                fire_at TEXT NOT NULL,
-                repeating BOOLEAN NOT NULL DEFAULT 0
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS kv_store (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS identities (
-                canonical_key TEXT PRIMARY KEY,
-                display_name TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'guest',
-                honorific TEXT NOT NULL DEFAULT '',
-                updated_at REAL NOT NULL DEFAULT 0
-            )
-        """)
-    _check_schema_upgrades(conn)
-    _run_migrations()
+def init_db(force: bool = False):
+    global _initialized_path
+    want = str(_DB_PATH)
+    if not force and _initialized_path == want:
+        return
+    with _init_lock:
+        if not force and _initialized_path == want:
+            return
+        conn = _get_conn()
+        # Set WAL mode once per database file (persistent in the SQLite header)
+        # instead of acquiring an exclusive WAL header lock on every new thread.
+        conn.execute("PRAGMA journal_mode=WAL")
+        with conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    personality TEXT NOT NULL DEFAULT 'omega7',
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS memory_facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    personality TEXT NOT NULL DEFAULT 'omega7',
+                    fact TEXT NOT NULL,
+                    is_longterm BOOLEAN NOT NULL DEFAULT 0,
+                    UNIQUE(personality, fact, is_longterm)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id TEXT PRIMARY KEY,
+                    message TEXT NOT NULL,
+                    fire_at TEXT NOT NULL,
+                    repeating BOOLEAN NOT NULL DEFAULT 0
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS kv_store (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS identities (
+                    canonical_key TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'guest',
+                    honorific TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0
+                )
+            """)
+        _check_schema_upgrades(conn)
+        _run_migrations()
+        _initialized_path = want
 
 
 def _check_schema_upgrades(conn):
@@ -231,12 +277,12 @@ def append_history(role: str, content, personality: Optional[str] = None):
         # Enforce the history limit in chunks: trimming a turn or two on every append
         # would change the start of the conversation each time and defeat prompt
         # caching, so let it grow by HISTORY_TRIM_SLACK rows, then cut back to the limit.
-        limit = config.HISTORY_LIMIT
+        limit = int(config.HISTORY_LIMIT)
         count = conn.execute("SELECT COUNT(*) FROM history WHERE personality = ?", (p,)).fetchone()[0]
         if count > limit + HISTORY_TRIM_SLACK:
             conn.execute(
-                f"DELETE FROM history WHERE personality = ? AND id NOT IN (SELECT id FROM history WHERE personality = ? ORDER BY id DESC LIMIT {limit})",
-                (p, p)
+                "DELETE FROM history WHERE personality = ? AND id NOT IN (SELECT id FROM history WHERE personality = ? ORDER BY id DESC LIMIT ?)",
+                (p, p, limit)
             )
 
 def get_history(personality: Optional[str] = None) -> list[dict]:
@@ -300,8 +346,8 @@ def enforce_memory_limit(limit: int, personality: Optional[str] = None):
     p = _current_personality(personality)
     with conn:
         conn.execute(
-            f"DELETE FROM memory_facts WHERE is_longterm = 0 AND personality = ? AND id NOT IN (SELECT id FROM memory_facts WHERE is_longterm = 0 AND personality = ? ORDER BY id DESC LIMIT {limit})",
-            (p, p)
+            "DELETE FROM memory_facts WHERE is_longterm = 0 AND personality = ? AND id NOT IN (SELECT id FROM memory_facts WHERE is_longterm = 0 AND personality = ? ORDER BY id DESC LIMIT ?)",
+            (p, p, int(limit))
         )
 
 def update_memory_fact(old_fact: str, new_fact: str, longterm: bool = False, personality: Optional[str] = None):

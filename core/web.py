@@ -1,8 +1,8 @@
 from __future__ import annotations
 from core import web_campaign
+import concurrent.futures
 import http.server
 import os
-import socketserver
 import threading
 import json
 import queue
@@ -871,13 +871,56 @@ _TLS_HANDSHAKE_TIMEOUT = 15.0   # seconds a client gets to finish the TLS handsh
 _CONNECTION_IDLE_TIMEOUT = 60.0  # seconds a connection may sit idle mid-request
 
 
-class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    """Threaded server that does the TLS handshake on each connection's own worker
-    thread. Wrapping the listening socket instead would run every handshake inside
-    accept() on the single serving thread, so one client that connects and says
-    nothing would freeze the whole remote."""
+_HTTP_MAX_WORKERS = 24
+_MJPEG_SEM = threading.Semaphore(4)
+
+
+class ThreadingHTTPServer(http.server.HTTPServer):
+    """Bounded thread-pool HTTP server that does the TLS handshake on each
+    connection's own worker thread. Wrapping the listening socket instead would
+    run every handshake inside accept() on the single serving thread, so one
+    client that connects and says nothing would freeze the whole remote; using a
+    bounded pool caps worker threads and FDs under concurrent/stalled traffic."""
+    allow_reuse_address = True
     daemon_threads = True
     ssl_context = None
+
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        bind_and_activate=True,
+        max_workers: int = _HTTP_MAX_WORKERS,
+    ):
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="web_http"
+        )
+        self._pool_closed = False
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+    def process_request(self, request, client_address):
+        if self._pool_closed:
+            self.shutdown_request(request)
+            return
+        try:
+            self._pool.submit(self.process_request_thread, request, client_address)
+        except RuntimeError:
+            self.shutdown_request(request)
+
+    def server_close(self):
+        self._pool_closed = True
+        try:
+            super().server_close()
+        finally:
+            self._pool.shutdown(wait=False, cancel_futures=True)
 
     def finish_request(self, request, client_address):
         if self.ssl_context is None:
@@ -1445,37 +1488,53 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_ocular_stream(self) -> None:
         from core import display
-        self.send_response(200)
-        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("Expires", "0")
-        self.end_headers()
+        if not _MJPEG_SEM.acquire(blocking=False):
+            self.send_response(503)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"Too many active video streams")
+            return
         try:
-            import time
-            while True:
-                img_bytes = display.get_ocular_frame_bytes()
-                if img_bytes:
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
+            self.end_headers()
+            last_seq = -1
+            last_sent_at = 0.0
+            while not getattr(self.server, "_pool_closed", False):
+                seq, img_bytes = display.wait_for_ocular_frame(last_seq, timeout=1.0)
+                now = time.monotonic()
+                if img_bytes and (seq != last_seq or (now - last_sent_at) >= 1.0):
                     self.wfile.write(b"--frame\r\n")
                     self.wfile.write(b"Content-Type: image/jpeg\r\n")
                     self.wfile.write(f"Content-Length: {len(img_bytes)}\r\n\r\n".encode())
                     self.wfile.write(img_bytes)
                     self.wfile.write(b"\r\n")
-                time.sleep(0.033)
+                    last_sent_at = now
+                last_seq = seq
         except Exception:
             pass
+        finally:
+            _MJPEG_SEM.release()
 
     def _handle_camera_stream(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("Expires", "0")
-        self.end_headers()
+        if not _MJPEG_SEM.acquire(blocking=False):
+            self.send_response(503)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"Too many active video streams")
+            return
         try:
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
+            self.end_headers()
             from core import camera
-            import time
-            while True:
+            while not getattr(self.server, "_pool_closed", False):
                 img_bytes = camera.get_camera_frame_bytes()
                 if img_bytes:
                     self.wfile.write(b"--frame\r\n")
@@ -1486,6 +1545,8 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
                 time.sleep(0.04)
         except Exception:
             pass
+        finally:
+            _MJPEG_SEM.release()
 
     def _handle_game_status(self) -> None:
         """GET /api/game/status — current Bard's Tale agent state."""
