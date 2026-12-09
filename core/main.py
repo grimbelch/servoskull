@@ -270,7 +270,11 @@ def _do_update_async():
         time.sleep(2)
         active_svc = _get_active_service()
         print(f"[skull] Update complete. Restarting service '{active_svc}'...")
-        subprocess.run(["sudo", "systemctl", "restart", active_svc], check=True)
+        ctl = pathlib.Path("/usr/local/sbin/omega7-ctl")
+        if ctl.exists():
+            subprocess.run(["sudo", "-n", str(ctl), "restart", active_svc], check=True)
+        else:
+            subprocess.run(["sudo", "systemctl", "restart", active_svc], check=True)
     except subprocess.CalledProcessError as ce:
         display.stop_update_progress()
         err_msg = ce.stderr or ce.stdout or str(ce)
@@ -346,20 +350,31 @@ def _execute_pending_system_command():
         cmd = _pending_system_command
         _pending_system_command = None
         import subprocess
+        ctl = pathlib.Path("/usr/local/sbin/omega7-ctl")
         print(f"[skull] Executing pending system command: {cmd}")
         try:
             if cmd == "reboot":
-                subprocess.run(["sudo", "systemctl", "reboot"], check=True)
+                if ctl.exists():
+                    subprocess.run(["sudo", "-n", str(ctl), "reboot"], check=True)
+                else:
+                    subprocess.run(["sudo", "systemctl", "reboot"], check=True)
             elif cmd == "shutdown":
-                subprocess.run(["sudo", "systemctl", "poweroff"], check=True)
+                if ctl.exists():
+                    subprocess.run(["sudo", "-n", str(ctl), "poweroff"], check=True)
+                else:
+                    subprocess.run(["sudo", "systemctl", "poweroff"], check=True)
             elif cmd.startswith("switch_"):
-                target = cmd.split("_")[1]
-                script_path = pathlib.Path(__file__).parent.parent / "switch-personality"
-                subprocess.run([
-                    "sudo", "systemd-run",
-                    "--unit=personality-switcher",
-                    str(script_path.resolve()), target
-                ], check=True)
+                target = cmd.split("_", 1)[1]
+                if target not in ("jax", "omega7"):
+                    print(f"[skull] Refused invalid personality target: {target!r}")
+                    return
+                if ctl.exists():
+                    subprocess.run(["sudo", "-n", str(ctl), "switch-personality", target], check=True)
+                else:
+                    # Update SKULL_NAME in user-owned files cleanly without running repo scripts as root.
+                    config.set_env_vars({"SKULL_NAME": target}, create=True)
+                    active_svc = _get_active_service()
+                    subprocess.run(["sudo", "systemctl", "restart", active_svc], check=True)
         except Exception as e:
             print(f"[skull] System command error: {e}")
 
@@ -972,10 +987,10 @@ def _spotify_poller_loop():
             time.sleep(30.0)
 
 
-# Maintenance commands (update / reboot / shutdown) are confirmed with a spoken "yes".
-# Destructive biometric actions (purge / overwrite existing profile) require reading
-# aloud a 4-digit physical-presence code shown on the eye screen — keeping the eye
-# code ungated as root of trust so the owner can never be locked out by a cold or mic swap.
+# Destructive / privileged actions (update, reboot, shutdown, personality switch,
+# printer/cast/honorific changes, identity purge, and biometric overwrite/owner enrollment)
+# require reading aloud a 4-digit physical-presence code shown on the eye screen — keeping
+# the eye code as root of trust so a replay attack or guest voice cannot run them.
 _MAINT_LABELS = {
     "update": "a system update",
     "reboot": "a full reboot",
@@ -983,8 +998,16 @@ _MAINT_LABELS = {
     "purge": "an identity purge",
     "overwrite_voice": "overwriting the voice profile",
     "overwrite_face": "overwriting the face profile",
+    "switch_personality": "switching personality",
+    "set_honorific": "changing the owner honorific",
+    "set_cast_target": "changing the cast target",
+    "connect_bambu_printer": "pairing the 3D printer",
 }
-_EYE_CODE_ACTIONS = frozenset({"purge", "overwrite_voice", "overwrite_face"})
+_EYE_CODE_ACTIONS = frozenset({
+    "purge", "overwrite_voice", "overwrite_face",
+    "update", "reboot", "shutdown",
+    "switch_personality", "set_honorific", "set_cast_target", "connect_bambu_printer",
+})
 _MAINT_CONFIRM_SECS = 30.0
 _EYE_CODE_CONFIRM_SECS = 60.0
 
@@ -1025,6 +1048,10 @@ def _maintenance_prompt(action: str, arg: str | None = None) -> str:
                     "Read the four digit code on my eye screen to replace it, or say cancel.")
         return (f"A visage profile for {arg} already exists in the archives. "
                 "Speak the four digit code shown on my ocular to overwrite it, or say cancel.")
+    if action in _EYE_CODE_ACTIONS:
+        if config.PERSONALITY.get("eye_animation") == "dog":
+            return f"Do you really want {label}? Read the four digit code on my eye screen to confirm, or say cancel!"
+        return f"Master, confirm {label}. Speak the four digit code shown on my ocular to proceed, or say cancel."
     if config.PERSONALITY.get("eye_animation") == "dog":
         return f"Do you really want {label}? Say yes if you're sure!"
     return f"Master, confirm {label} of this unit? Speak yes to proceed."
@@ -1146,7 +1173,8 @@ def _cleanup_expired_maintenance(
     action, arg, expires_at = pending
     if t <= float(expires_at):
         return pending
-    print(f"[skull] Pending {action}{f' ({arg})' if arg else ''} confirmation expired without reply.")
+    safe_arg = "<redacted>" if action == "connect_bambu_printer" else arg
+    print(f"[skull] Pending {action}{f' ({safe_arg})' if safe_arg else ''} confirmation expired without reply.")
     try:
         eyes.set_confirming(None)
     except Exception:
@@ -1208,6 +1236,56 @@ def _run_maintenance(action: str, arg: str | None, on_wake) -> None:
         except Exception as e:
             print(f"[skull] Confirmed face overwrite error: {e}")
         return
+    if action == "switch_personality":
+        farewell = switch_personality(arg or "")
+        try:
+            eyes.on()
+            _speak_interruptible(tts.synthesize(farewell), on_wake)
+        except Exception:
+            pass
+        _execute_pending_system_command()
+        return
+    if action == "set_honorific":
+        result = config.set_honorific(arg or "")
+        print(f"[skull] {result}")
+        try:
+            eyes.on()
+            _speak_interruptible(tts.synthesize(result), on_wake)
+        except Exception:
+            pass
+        return
+    if action == "set_cast_target":
+        import json as _json
+        try:
+            payload = _json.loads(arg or "{}")
+            result = brain._apply_cast_target(str(payload.get("device_name", "")), bool(payload.get("enabled", False)))
+        except Exception as e:
+            result = f"Failed to update cast target: {e}"
+        print(f"[skull] {result}")
+        try:
+            eyes.on()
+            _speak_interruptible(tts.synthesize(result), on_wake)
+        except Exception:
+            pass
+        return
+    if action == "connect_bambu_printer":
+        import json as _json
+        try:
+            payload = _json.loads(arg or "{}")
+            result = brain._apply_bambu_printer_config(
+                str(payload.get("ip", "")),
+                str(payload.get("serial", "")),
+                str(payload.get("access_code", "")),
+            )
+        except Exception as e:
+            result = f"Failed to pair 3D printer: {e}"
+        print(f"[skull] {result}")
+        try:
+            eyes.on()
+            _speak_interruptible(tts.synthesize(result), on_wake)
+        except Exception:
+            pass
+        return
     key, default = {
         "update": ("update_message", "Initiating system update."),
         "reboot": ("reboot_message", "Initiating system reboot."),
@@ -1237,7 +1315,8 @@ def request_maintenance(action: str, arg: str | None = None) -> str:
     global _maintenance_requested
     _maintenance_requested = (action, arg)
     how = "the 4-digit eye code" if action in _EYE_CODE_ACTIONS else "spoken confirmation"
-    print(f"[skull] Claude requested {action}{f' of {arg}' if arg else ''} — awaiting {how}.")
+    safe_arg = "<redacted>" if action == "connect_bambu_printer" else arg
+    print(f"[skull] Claude requested {action}{f' of {safe_arg}' if safe_arg else ''} — awaiting {how}.")
     return (f"{_MAINT_LABELS[action].capitalize()} has NOT been started. It requires {how}, "
             "which the system will prompt for immediately after your reply. Reply with one "
             "short sentence at most, and do not say that it has happened.")
@@ -1758,30 +1837,134 @@ def _h_spotify_volume(intent, turn: _Turn) -> bool:
     return True
 
 
+def _turn_role(turn: _Turn) -> str:
+    """Resolve the speaker's trust role for local intent & tool gating."""
+    if turn.from_web:
+        return "owner"
+    if config.is_owner_name(turn.speaker_name):
+        return "owner"
+    if turn.speaker_name:
+        try:
+            row = db.get_identity(turn.speaker_name)
+            if row and row.get("role"):
+                return str(row["role"])
+        except Exception:
+            pass
+        return "guest"
+    return "unknown"
+
+
+def _has_any_owner_biometric() -> bool:
+    """True if any enrolled voice or face profile belongs to an owner.
+
+    Fails closed (returns True) on unexpected errors so a transient failure
+    never opens the first-run bootstrap path.
+    """
+    try:
+        from core import speaker_id
+        for name in speaker_id.enrolled_names():
+            if config.is_owner_name(name):
+                return True
+            row = db.get_identity(name)
+            if row and row.get("role") == "owner":
+                return True
+    except ImportError:
+        pass
+    except Exception:
+        return True
+    try:
+        from core import face_rec
+        for name in face_rec.enrolled_names():
+            if config.is_owner_name(name):
+                return True
+            row = db.get_identity(name)
+            if row and row.get("role") == "owner":
+                return True
+    except ImportError:
+        pass
+    except Exception:
+        return True
+    return False
+
+
+def _is_owner_turn(
+    turn: _Turn,
+    *,
+    allow_recent_face: bool = False,
+    allow_uninitialized: bool = False,
+) -> bool:
+    """True if this turn is authorized as the owner.
+
+    `allow_recent_face` accepts a recent (<30s) owner face match (so a hoarse
+    owner standing in front of the camera can still pull up the web access code).
+    `allow_uninitialized` permits bootstrapping on a fresh unit before any owner
+    voice or face profile has been enrolled.
+    """
+    if _turn_role(turn) == "owner":
+        return True
+    if allow_recent_face:
+        try:
+            from core import identity
+            snap = identity.snapshot()
+            fname = snap.get("last_face")
+            age = snap.get("face_age_secs")
+            if isinstance(fname, str) and fname and age is not None and float(age) <= 30.0:
+                if config.is_owner_name(fname):
+                    return True
+                row = db.get_identity(fname)
+                if row and row.get("role") == "owner":
+                    return True
+        except Exception:
+            pass
+    if allow_uninitialized and not _has_any_owner_biometric():
+        return True
+    return False
+
+
+def _deny_non_owner(turn: _Turn, what: str = "perform that action") -> bool:
+    print(f"[skull] Refused owner-only local action ({what}) from speaker={turn.speaker_name!r} (role={_turn_role(turn)}).")
+    _say(turn, f"Access denied. Only the recognized owner may {what}.")
+    return True
+
+
 def _h_dice(intent, turn: _Turn) -> bool:
     a = intent.args
+    role = _turn_role(turn)
     if a["game"] == "necromunda":
         result = brain._execute_tool(
             "roll_necromunda_dice",
-            {"count": a["count"], "dice_type": a["dice_type"]})
+            {"count": a["count"], "dice_type": a["dice_type"]},
+            role=role, from_web=turn.from_web)
     elif a.get("sides") == 6 and "necromunda" in brain.get_current_game().lower():
         # While Necromunda is the active game, a plain D6 is Necromunda's D6:
         # rolled by its own roller and shown on its own dice. Asking for "three
         # D6" mid-game should not quietly fall through to a generic roller.
         result = brain._execute_tool(
             "roll_necromunda_dice",
-            {"count": a["count"], "dice_type": "d6", "target": a["target"]})
+            {"count": a["count"], "dice_type": "d6", "target": a["target"]},
+            role=role, from_web=turn.from_web)
     else:
         result = brain._execute_tool(
             "roll_standard_dice",
-            {"count": a["count"], "sides": a["sides"], "target": a["target"]})
+            {"count": a["count"], "sides": a["sides"], "target": a["target"]},
+            role=role, from_web=turn.from_web)
     _say(turn, result)
     return True
 
 
 def _h_personality_switch(intent, turn: _Turn) -> bool:
-    _say(turn, switch_personality(intent.args["target"]))
-    _execute_pending_system_command()
+    if not _is_owner_turn(turn):
+        return _deny_non_owner(turn, "switch personality")
+    target = str(intent.args["target"]).strip().lower()
+    if turn.from_web:
+        _say(turn, switch_personality(target))
+        _execute_pending_system_command()
+        return True
+    turn.pending_maintenance = ("switch_personality", target, time.time() + _EYE_CODE_CONFIRM_SECS)
+    _arm_eye_code_if_needed("switch_personality")
+    _say(turn, _maintenance_prompt("switch_personality", target))
+    turn.skip_wake_word = True
+    turn.skip_ack = True
     return True
 
 
@@ -1833,7 +2016,9 @@ def _h_volume(intent, turn: _Turn) -> bool:
 
 def _h_quiet_mode(intent, turn: _Turn) -> bool:
     enabled = intent.args["enabled"]
-    result = brain._execute_tool("set_quiet_mode", {"enabled": enabled})
+    result = brain._execute_tool(
+        "set_quiet_mode", {"enabled": enabled}, role=_turn_role(turn), from_web=turn.from_web
+    )
     print(f"[skull] {result}")
     # Speak the acknowledgement before falling silent, not after.
     _say(turn, result)
@@ -1841,29 +2026,49 @@ def _h_quiet_mode(intent, turn: _Turn) -> bool:
 
 
 def _h_voice_output(intent, turn: _Turn) -> bool:
+    if not _is_owner_turn(turn):
+        return _deny_non_owner(turn, "change voice output")
     if "cast" in intent.args:
-        result = brain._execute_tool("set_cast_target", {"enabled": intent.args["cast"]})
-    else:
-        result = audio.set_voice_target(intent.args["target"])
+        enabled = bool(intent.args["cast"])
+        if turn.from_web:
+            result = brain._apply_cast_target(config.GOOGLE_HOME_DEVICE, enabled)
+            print(f"[skull] {result}")
+            _say(turn, result)
+            return True
+        import json as _json
+        payload = _json.dumps({"device_name": config.GOOGLE_HOME_DEVICE, "enabled": enabled})
+        turn.pending_maintenance = ("set_cast_target", payload, time.time() + _EYE_CODE_CONFIRM_SECS)
+        _arm_eye_code_if_needed("set_cast_target")
+        _say(turn, _maintenance_prompt("set_cast_target"))
+        turn.skip_wake_word = True
+        turn.skip_ack = True
+        return True
+    result = audio.set_voice_target(intent.args["target"])
     print(f"[skull] {result}")
     _say(turn, result)
     return True
 
 
 def _h_sleep_schedule(intent, turn: _Turn) -> bool:
+    if not _is_owner_turn(turn):
+        return _deny_non_owner(turn, "change the sleep schedule")
     a = intent.args
+    role = _turn_role(turn)
     if a.get("enabled") is False and "start_hour" not in a:
-        result = brain._execute_tool("set_sleep_schedule", {"enabled": False})
+        result = brain._execute_tool("set_sleep_schedule", {"enabled": False}, role=role, from_web=turn.from_web)
     else:
         result = brain._execute_tool("set_sleep_schedule", {
-            "start_hour": a["start_hour"], "end_hour": a["end_hour"], "enabled": True})
+            "start_hour": a["start_hour"], "end_hour": a["end_hour"], "enabled": True},
+            role=role, from_web=turn.from_web)
     print(f"[skull] {result}")
     _say(turn, result)
     return True
 
 
 def _h_active_game(intent, turn: _Turn) -> bool:
-    result = brain._execute_tool("set_active_game", {"game": intent.args["game"]})
+    result = brain._execute_tool(
+        "set_active_game", {"game": intent.args["game"]}, role=_turn_role(turn), from_web=turn.from_web
+    )
     print(f"[skull] {result}")
     _say(turn, result)
     return True
@@ -1882,7 +2087,9 @@ def _maybe_drift_mood() -> str | None:
 
 
 def _h_shift_mood(intent, turn: _Turn) -> bool:
-    result = brain._execute_tool("shift_mood", {"mood": intent.args["mood"]})
+    result = brain._execute_tool(
+        "shift_mood", {"mood": intent.args["mood"]}, role=_turn_role(turn), from_web=turn.from_web
+    )
     print(f"[skull] {result}")
     _say(turn, result)
     return True
@@ -1907,9 +2114,22 @@ def _h_show_picture(intent, turn: _Turn) -> bool:
 
 
 def _h_honorific(intent, turn: _Turn) -> bool:
-    result = config.set_honorific(intent.args["name"])
-    print(f"[skull] {result}")
-    _say(turn, result)
+    if not _is_owner_turn(turn):
+        return _deny_non_owner(turn, "change the owner honorific")
+    honorific = " ".join(str(intent.args.get("name", "") or "").replace("\x00", "").split())[:40]
+    if not honorific:
+        _say(turn, "Please specify a valid honorific.")
+        return True
+    if turn.from_web:
+        result = config.set_honorific(honorific)
+        print(f"[skull] {result}")
+        _say(turn, result)
+        return True
+    turn.pending_maintenance = ("set_honorific", honorific, time.time() + _EYE_CODE_CONFIRM_SECS)
+    _arm_eye_code_if_needed("set_honorific")
+    _say(turn, _maintenance_prompt("set_honorific", honorific))
+    turn.skip_wake_word = True
+    turn.skip_ack = True
     return True
 
 
@@ -1923,19 +2143,27 @@ def _h_response_length(intent, turn: _Turn) -> bool:
 
 def _h_maintenance_command(intent, turn: _Turn) -> bool:
     action = intent.args["action"]
-    print(f"[skull] Local {action} intent detected — awaiting confirmation.")
-    turn.pending_maintenance = (action, None, time.time() + _MAINT_CONFIRM_SECS)
+    if not _is_owner_turn(turn):
+        return _deny_non_owner(turn, "initiate system maintenance")
+    if turn.from_web:
+        _run_maintenance(action, None, turn.on_wake)
+        return True
+    print(f"[skull] Local {action} intent detected — awaiting eye-code confirmation.")
+    ttl = _EYE_CODE_CONFIRM_SECS if action in _EYE_CODE_ACTIONS else _MAINT_CONFIRM_SECS
+    turn.pending_maintenance = (action, None, time.time() + ttl)
+    _arm_eye_code_if_needed(action)
     _say(turn, _maintenance_prompt(action))
-    turn.skip_wake_word = True  # listen straight away for the yes/no
+    turn.skip_wake_word = True  # listen straight away for the 4-digit eye code
     turn.skip_ack = True
     return True
 
 
 def _h_voice_registration(intent, turn: _Turn) -> bool:
-    # Handled directly so a misidentified owner (e.g. after a mic change or cold)
-    # can still initiate re-enrollment — gated by the physical eye-screen code
-    # whenever an existing profile would be overwritten (unless already sent
-    # from the authenticated web remote).
+    # Owner-only (including authenticated web remote). Any enrollment targeting an
+    # owner name, an existing profile in EITHER modality, or a non-guest DB identity
+    # requires reading aloud the physical 4-digit eye-screen code.
+    if not _is_owner_turn(turn, allow_recent_face=True, allow_uninitialized=True):
+        return _deny_non_owner(turn, "enroll a voice profile")
     raw_name = intent.args["name"] or config.owner_name()
     if not raw_name:
         _say(
@@ -1951,8 +2179,7 @@ def _h_voice_registration(intent, turn: _Turn) -> bool:
         return True
     print(f"[skull] Voice registration requested for '{name}' (from_web={turn.from_web}).")
     try:
-        from core import speaker_id
-        if speaker_id.has_profile(name) and not turn.from_web:
+        if brain._enrollment_requires_eye_code(name) and not turn.from_web:
             turn.pending_maintenance = ("overwrite_voice", name, time.time() + _EYE_CODE_CONFIRM_SECS)
             _arm_eye_code_if_needed("overwrite_voice")
             _say(turn, _maintenance_prompt("overwrite_voice", name))
@@ -1966,7 +2193,11 @@ def _h_voice_registration(intent, turn: _Turn) -> bool:
 
 
 def _h_web_access_code(intent, turn: _Turn) -> bool:
-    # Shown on the eye, never spoken aloud or logged.
+    # Shown on the eye, never spoken aloud or logged. Gated to recognized owner
+    # (by voice OR recent face within 30s, or before any owner biometric is enrolled)
+    # so a guest in the room cannot summon an owner web session.
+    if not _is_owner_turn(turn, allow_recent_face=True, allow_uninitialized=True):
+        return _deny_non_owner(turn, "request the web access code")
     from core import web
     try:
         display.show_access_code(web.issue_access_code(), 60.0)
@@ -2042,6 +2273,25 @@ _LOCAL_INTENTS = (
 )
 
 
+# Local shortcuts that require an identified owner (matching brain._OWNER_ONLY_TOOLS).
+# (_h_web_access_code and _h_voice_registration perform their own owner check with
+# recent-face / fresh-unit bootstrap fallback.)
+_OWNER_ONLY_LOCAL_HANDLERS = frozenset({
+    _h_conversation_reset,
+    _h_personality_switch,
+    _h_display_rotation,
+    _h_voice_wait,
+    _h_wake_sensitivity,
+    _h_mic_sensitivity,
+    _h_voice_output,
+    _h_sleep_schedule,
+    _h_honorific,
+    _h_maintenance_command,
+    _h_voice_cache_refresh,
+    _h_tts_switch,
+})
+
+
 def _run_local_intents(turn: _Turn) -> bool:
     """Run the local intent table; True if the turn was finished without the model."""
     from games.bardstale import agent as bt
@@ -2061,6 +2311,8 @@ def _run_local_intents(turn: _Turn) -> bool:
         if intent is None:
             continue
         print(f"[skull] Local intent: {intent.kind}" + (f" {intent.args}" if intent.args else ""))
+        if handler in _OWNER_ONLY_LOCAL_HANDLERS and not _is_owner_turn(turn):
+            return _deny_non_owner(turn, "change system settings")
         if handler(intent, turn):
             return True
     return False
@@ -2116,15 +2368,17 @@ def _deliver(ann: announcements.Announcement, on_wake) -> bool:
 def main():
     audio.wait_for_sound_server()
     brain.register_reload_cb(refresh_voice_cache)
-    # Claude's tools only request these; they run after a spoken yes (see request_maintenance).
-    brain.register_update_cb(lambda: request_maintenance("update"))
-    brain.register_reboot_cb(lambda: request_maintenance("reboot"))
-    brain.register_shutdown_cb(lambda: request_maintenance("shutdown"))
+    # Voice turns require physical 4-digit eye-code confirmation; authenticated
+    # web remote turns (from_web=True) execute directly since remote users cannot read the eye.
+    brain.register_update_cb(lambda from_web=False: self_update() if from_web else request_maintenance("update"))
+    brain.register_reboot_cb(lambda from_web=False: reboot_system() if from_web else request_maintenance("reboot"))
+    brain.register_shutdown_cb(lambda from_web=False: shutdown_system() if from_web else request_maintenance("shutdown"))
     brain.register_purge_identity_cb(lambda name: request_maintenance("purge", name))
     brain.register_overwrite_face_cb(lambda name: request_maintenance("overwrite_face", name))
     brain.register_overwrite_voice_cb(lambda name: request_maintenance("overwrite_voice", name))
     brain.register_forget_carried_speaker_cb(forget_carried_speaker)
     brain.register_switch_personality_cb(switch_personality)
+    brain.register_confirm_action_cb(request_maintenance)
     from core import identity
     identity.register_departure_cb(_on_tof_departure)
 
@@ -2631,8 +2885,9 @@ def main():
                 # ── 3. Transcribe ──────────────────────────────────────────────────────
                 wav = audio.pcm_to_wav_bytes(pcm, pcm_rate)
                 if config.AUDIO_DEBUG:
-                    pathlib.Path("/tmp/skull_debug.wav").write_bytes(wav)
-                    print("[skull] DEBUG: saved recording to /tmp/skull_debug.wav — open it to hear what the mic captured")
+                    dbg_path = config.data_path("skull_debug.wav")
+                    config.atomic_write(dbg_path, wav, mode=0o600)
+                    print(f"[skull] DEBUG: saved recording to {dbg_path} (mode 0600)")
 
                 # Speaker ID (local, full-rate audio) runs alongside the Whisper upload,
                 # which only needs 16 kHz audio (3x smaller than the mic's native rate).

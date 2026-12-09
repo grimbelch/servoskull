@@ -24,7 +24,6 @@ import os
 import pathlib
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from typing import Optional
@@ -49,7 +48,12 @@ STATE_NAME = "omega7"
 STATE_FILE = MAME_DIR / "sta" / "apple2e" / f"{STATE_NAME}.sta"
 
 _shm = pathlib.Path("/dev/shm")
-RUN_DIR = (_shm if _shm.is_dir() else pathlib.Path(tempfile.gettempdir())) / "omega7-bardstale"
+_uid = os.getuid() if hasattr(os, "getuid") else None
+RUN_DIR = (
+    (_shm / f"omega7-bardstale-{_uid}")
+    if (_shm.is_dir() and _uid is not None)
+    else config.data_path("bardstale-run")
+)
 
 _lock = threading.Lock()        # start/stop
 _cmd_lock = threading.Lock()    # one writer for RUN_DIR/cmd
@@ -153,7 +157,11 @@ def start(resume: bool = True) -> bool:
             _drive0 = "boot"
 
         shutil.rmtree(RUN_DIR, ignore_errors=True)
-        RUN_DIR.mkdir(parents=True)
+        RUN_DIR.mkdir(parents=True, mode=0o700)
+        try:
+            os.chmod(RUN_DIR, 0o700)
+        except OSError:
+            pass
         MAME_DIR.mkdir(parents=True, exist_ok=True)
         _frame_cache = (-1, None)
 

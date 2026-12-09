@@ -219,15 +219,15 @@ def build_tools() -> list[dict]:
             "properties": {
                 "ip_address": {
                     "type": "string",
-                    "description": "IP address of the 3D printer, e.g. '192.168.0.81'",
+                    "description": "IP address of the 3D printer, e.g. '192.0.2.50'",
                 },
                 "serial_number": {
                     "type": "string",
-                    "description": "Serial number of the 3D printer, e.g. '0938AC5B0600679'",
+                    "description": "Serial number of the 3D printer, e.g. '01P00A000000000'",
                 },
                 "access_code": {
                     "type": "string",
-                    "description": "Access code from printer settings e.g. '87c83659'",
+                    "description": "Access code from printer settings e.g. '12345678'",
                 },
             },
             "required": [],
@@ -776,7 +776,7 @@ def build_tools() -> list[dict]:
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Name of the person being registered (e.g. 'Sean', 'Sarah')."
+                    "description": "Name of the person being registered (e.g. 'Devon', 'Morgan')."
                 }
             },
             "required": ["name"]
@@ -790,7 +790,7 @@ def build_tools() -> list[dict]:
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Name of the person registering their voice (e.g. 'Sean', 'Alex')."
+                    "description": "Name of the person registering their voice (e.g. 'Devon', 'Alex')."
                 }
             },
             "required": ["name"]

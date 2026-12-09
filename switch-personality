@@ -3,77 +3,124 @@
 # switch-personality  —  toggle between personalities on this Pi
 #
 # Usage:
-#   switch-personality <target>
+#   switch-personality <jax|omega7>
 #
-# The script updates SKULL_NAME in .env and restarts the active service.
+# Updates SKULL_NAME safely (without root-owning .env or using sed/pkill) and
+# restarts the active service via /usr/local/sbin/omega7-ctl when installed.
 # ─────────────────────────────────────────────────────────────────────────────
 
 set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="$BASE_DIR/.env"
+SETTINGS_FILE="${OMEGA7_DATA_DIR:-$HOME/.config/omega7}/settings.json"
+CTL="/usr/local/sbin/omega7-ctl"
 
 # Find the active service (omega7 or omega8)
-current_svc=""
+current_svc="omega7.service"
 if systemctl is-active --quiet omega8.service >/dev/null 2>&1; then
     current_svc="omega8.service"
 elif systemctl is-active --quiet omega7.service >/dev/null 2>&1; then
     current_svc="omega7.service"
-else
-    # Fallback to the hostname-based service
-    current_svc="$(hostname).service"
 fi
 
 target="${1:-}"
 
 if [[ -z "$target" || "$target" == "status" ]]; then
-    echo "Usage: switch-personality <target>"
+    echo "Usage: switch-personality <jax|omega7>"
     echo "Available personalities:"
-    python3 -c '
+    python3 - "$BASE_DIR/personalities/personalities.json" <<'PY'
 import json, sys
 try:
-    with open("'"$BASE_DIR"'/personalities/personalities.json") as f:
-        data = json.load(f)["personalities"]
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f).get("personalities", {})
     for k, v in data.items():
-        print(f"  {k} - {v.get(\"name\", k)}")
-except:
+        print(f"  {k} - {v.get('name', k)}")
+except Exception:
     pass
-'
+PY
     exit 1
 fi
 
 target="${target,,}" # lowercase
+case "$target" in
+    jax|omega7) ;;
+    *)
+        echo "ERROR: unknown personality '$target'. Allowed: jax, omega7." >&2
+        exit 1
+        ;;
+esac
 
-label=$(python3 -c '
+label=$(python3 - "$BASE_DIR/personalities/personalities.json" "$target" <<'PY'
 import json, sys
 try:
-    with open("'"$BASE_DIR"'/personalities/personalities.json") as f:
-        data = json.load(f)["personalities"]
-    target = "'"$target"'"
-    if target in data:
-        print(data[target].get("name", target))
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f).get("personalities", {})
+    t = sys.argv[2]
+    if t in data:
+        print(data[t].get("name", t))
         sys.exit(0)
     sys.exit(1)
 except Exception as e:
     print(f"Error parsing json: {e}", file=sys.stderr)
     sys.exit(1)
-') || {
+PY
+) || {
     echo "ERROR: unknown personality '$target'." >&2
     exit 1
 }
 
-echo "🔄 Switching to $label ($target) ..."
+echo "Switching to $label ($target) ..."
 
-# 1. Update the .env file
-if [[ -f "$ENV_FILE" ]] && grep -q "^SKULL_NAME=" "$ENV_FILE"; then
-    sudo sed -i "s/^SKULL_NAME=.*/SKULL_NAME=$target/" "$ENV_FILE"
-else
-    echo "SKULL_NAME=$target" | sudo tee -a "$ENV_FILE" >/dev/null
+if [[ -x "$CTL" ]]; then
+    sudo -n "$CTL" switch-personality "$target"
+    echo "$label is active on $current_svc."
+    exit 0
 fi
 
-# 2. Restart the active service to load the new config
+# Fallback when omega7-ctl is not yet installed: update user-owned config atomically
+python3 - "$ENV_FILE" "$SETTINGS_FILE" "$target" "$label" <<'PY'
+import json, os, pathlib, tempfile, sys
+
+env_path = pathlib.Path(sys.argv[1])
+settings_path = pathlib.Path(sys.argv[2])
+target = sys.argv[3]
+label = sys.argv[4]
+
+def atomic_write_0600(path: pathlib.Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+lines = []
+if env_path.exists():
+    lines = [l for l in env_path.read_text(encoding="utf-8").splitlines() if not l.startswith("SKULL_NAME=")]
+lines.append(f"SKULL_NAME={target}")
+atomic_write_0600(env_path, "\n".join(lines) + "\n")
+
+if settings_path.exists():
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data["SKULL_NAME"] = label
+            atomic_write_0600(settings_path, json.dumps(data, indent=2) + "\n")
+    except Exception:
+        pass
+PY
+
 echo "Restarting $current_svc ..."
-sudo pkill -9 -f 'core.main' 2>/dev/null || true
 sudo systemctl restart "$current_svc" || true
 
-echo "✅ $label is active on $current_svc."
+echo "$label is active on $current_svc."

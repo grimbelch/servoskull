@@ -104,7 +104,7 @@ healthy. Confirm the port really is reachable from the machine running the
 browser before touching anything else:
 
 ```bash
-nc -z omega7.panther-firefighter.ts.net 31415
+nc -z omega7.<your-tailnet>.ts.net 31415
 ```
 
 If that succeeds while nothing reaches 31415, the fault is in the module's saved
@@ -172,9 +172,9 @@ consequences:
 
 | From the GM's machine | Result |
 | :--- | :--- |
-| `192.168.0.108` (the Pi's LAN address) | blocked — stalls in `SYN-RECV` |
+| `192.0.2.108` (the Pi's LAN address) | blocked — stalls in `SYN-RECV` |
 | `omega7.local` | unreliable — resolves to IPv4 for browsers and is blocked, even though a shell may reach it over IPv6 link-local |
-| `omega7.panther-firefighter.ts.net` (Tailscale) | works |
+| `omega7.<your-tailnet>.ts.net` (Tailscale) | works |
 
 **Tailscale is therefore a hard requirement, not a convenience.** Any machine
 running the GM browser must be on the tailnet, and the Server Host must be the

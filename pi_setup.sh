@@ -7,18 +7,29 @@ set -e
 
 echo "=== Omega-7 Pi 5 Setup ==="
 
-# Load credentials from .env if present (filter to valid POSIX shell identifiers
-# so hyphenated per-personality keys like WAKE_WORD_MODEL_OMEGA-7 don't trip bash).
+# Load credentials from .env safely without shell-evaluating values (no `source`).
+# Only valid POSIX shell identifiers are exported; quotes are stripped literally.
 ENV_FILE="$HOME/Servoskull/.env"
 if [ -f "$ENV_FILE" ]; then
-    set -a
-    # shellcheck disable=SC1090
-    source <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" || true)
-    set +a
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ""|\#*) continue ;;
+        esac
+        key="${line%%=*}"
+        val="${line#*=}"
+        if [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            val="${val%$'\r'}"
+            if [[ ( "$val" == \"*\" && "$val" == *\" ) || ( "$val" == \'*\' && "$val" == *\' ) ]]; then
+                val="${val:1:${#val}-2}"
+            fi
+            export "$key=$val"
+        fi
+    done < "$ENV_FILE"
     echo "    Loaded credentials from .env"
 else
     echo "    WARNING: .env not found at $ENV_FILE — creating template .env for setup mode."
-    touch "$ENV_FILE"
+    install -m 600 /dev/null "$ENV_FILE"
 fi
 
 # ── 1. System packages ──────────────────────────────────────────────────────
@@ -129,6 +140,22 @@ sudo sed -i \
     -e "s|__HOME__|$HOME|g" \
     -e "s|__UID__|$USER_ID|g" \
     "$SERVICE_DST"
+
+# Install root-owned privileged control wrapper & tight sudoers rule (validated BEFORE install).
+if [ -f "$HOME/Servoskull/scripts/omega7-ctl" ]; then
+    sudo install -o root -g root -m 0755 "$HOME/Servoskull/scripts/omega7-ctl" /usr/local/sbin/omega7-ctl
+    TMP_SUDOERS="$(mktemp)"
+    printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/omega7-ctl *\n' "$USER" > "$TMP_SUDOERS"
+    if sudo visudo -cf "$TMP_SUDOERS"; then
+        sudo install -o root -g root -m 0440 "$TMP_SUDOERS" /etc/sudoers.d/omega7
+    else
+        echo "    ERROR: generated sudoers rule failed visudo validation; not installed." >&2
+        rm -f "$TMP_SUDOERS"
+        exit 1
+    fi
+    rm -f "$TMP_SUDOERS"
+fi
+
 sudo systemctl daemon-reload
 sudo systemctl enable "$SERVICE_NAME"
 echo "    Service $SERVICE_NAME enabled — starts automatically on every boot."

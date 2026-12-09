@@ -157,20 +157,20 @@ def test_recognize_all_min_iod_gate_multi_face_and_vision_prompt(monkeypatch):
     pytest.importorskip("cv2")
     from core import camera, config, face_rec
 
-    v_sean = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    v_devon = np.array([1.0, 0.0, 0.0], dtype=np.float32)
     v_northri = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Sean Speer"})
+    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Devon Mercer"})
     monkeypatch.setattr(config, "FACE_COSINE_THRESHOLD", 0.363)
     monkeypatch.setattr(config, "FACE_ID_MARGIN", 0.06)
     monkeypatch.setattr(config, "FACE_RECOG_MIN_IOD", 18.0)
-    monkeypatch.setattr(face_rec, "_embeddings_db", {"Sean": [v_sean], "Northri": [v_northri]})
+    monkeypatch.setattr(face_rec, "_embeddings_db", {"Devon": [v_devon], "Northri": [v_northri]})
     monkeypatch.setattr(face_rec, "_loaded_embedder", "sface")
     monkeypatch.setattr(face_rec, "active_embedder_name", lambda: "sface")
 
-    r_sean = _make_face_row(cx=200, cy=200, iod=44.0)
+    r_devon = _make_face_row(cx=200, cy=200, iod=44.0)
     r_northri = _make_face_row(cx=500, cy=200, iod=38.0)
     r_tiny = _make_face_row(cx=650, cy=100, iod=10.0)
-    monkeypatch.setattr(face_rec, "detect_faces", lambda _f, score_threshold=0.6: [r_sean, r_northri, r_tiny])
+    monkeypatch.setattr(face_rec, "detect_faces", lambda _f, score_threshold=0.6: [r_devon, r_northri, r_tiny])
 
     # Tag aligned crops by x-coordinate so fake embedder maps each face cleanly
     def _fake_align(_img, row):
@@ -181,7 +181,7 @@ def test_recognize_all_min_iod_gate_multi_face_and_vision_prompt(monkeypatch):
 
     def _fake_embed(crop):
         embed_calls[0] += 1
-        return (v_sean if int(crop[0, 0, 0]) == 10 else v_northri), "sface"
+        return (v_devon if int(crop[0, 0, 0]) == 10 else v_northri), "sface"
 
     monkeypatch.setattr(face_rec, "align_face", _fake_align)
     monkeypatch.setattr(face_rec, "_get_embedding", _fake_embed)
@@ -190,14 +190,14 @@ def test_recognize_all_min_iod_gate_multi_face_and_vision_prompt(monkeypatch):
     assert found is True
     assert len(matches) == 3
     assert embed_calls[0] == 2  # tiny 10px IOD face skipped embedder completely
-    assert matches[0].accepted and matches[0].name == "Sean"
+    assert matches[0].accepted and matches[0].name == "Devon"
     assert matches[1].accepted and matches[1].name == "Northri"
     assert not matches[2].accepted and matches[2].reason.startswith("face_too_small")
 
     primary, extras = camera._format_accepted_names(matches)
-    assert primary == "Sean" and extras == ["Northri"]
+    assert primary == "Devon" and extras == ["Northri"]
     _, prompt = camera._get_vision_prompt(primary, extra_names=extras)
-    assert "master 'Sean'" in prompt and "Northri" in prompt
+    assert "master 'Devon'" in prompt and "Northri" in prompt
 
 
 def test_recognize_best_of_frames_picks_sharpest_and_falls_back_on_blink(monkeypatch):

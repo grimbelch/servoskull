@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────────────────
+# omega7-ctl — Minimal root-owned privileged helper for Omega-7 / Omega-8.
+#
+# Installed to /usr/local/sbin/omega7-ctl (root:root, 0755) by pi_setup.sh and
+# permitted in /etc/sudoers.d/omega7. Replaces sudo systemd-run on user-writable
+# repo scripts so compromising the service user cannot escalate to root.
+#
+# Allowed subcommands ONLY:
+#   omega7-ctl restart <omega7|omega8>
+#   omega7-ctl reboot
+#   omega7-ctl poweroff
+#   omega7-ctl switch-personality <jax|omega7>
+# ─────────────────────────────────────────────────────────────────────────────
+
+set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+cmd="${1:-}"
+
+active_service() {
+    if systemctl is-active --quiet omega8.service 2>/dev/null; then
+        echo "omega8.service"
+    elif systemctl is-active --quiet omega7.service 2>/dev/null; then
+        echo "omega7.service"
+    else
+        echo "omega7.service"
+    fi
+}
+
+case "$cmd" in
+    restart)
+        svc="${2:-}"
+        case "$svc" in
+            omega7|omega7.service) exec systemctl restart omega7.service ;;
+            omega8|omega8.service) exec systemctl restart omega8.service ;;
+            *) echo "ERROR: disallowed service '$svc'" >&2; exit 2 ;;
+        esac
+        ;;
+    reboot)
+        exec systemctl reboot
+        ;;
+    poweroff)
+        exec systemctl poweroff
+        ;;
+    switch-personality)
+        target="${2:-}"
+        case "$target" in
+            jax|omega7) ;;
+            *) echo "ERROR: disallowed personality '$target'" >&2; exit 2 ;;
+        esac
+        svc="$(active_service)"
+        svc_user="$(systemctl show -p User --value "$svc" 2>/dev/null || true)"
+        svc_dir="$(systemctl show -p WorkingDirectory --value "$svc" 2>/dev/null || true)"
+        if [[ -z "$svc_user" || "$svc_user" == "root" ]]; then
+            svc_user="${SUDO_USER:-}"
+        fi
+        if [[ -z "$svc_user" || "$svc_user" == "root" ]]; then
+            echo "ERROR: refusing to resolve service user safely" >&2
+            exit 1
+        fi
+        user_home="$(getent passwd "$svc_user" | cut -d: -f6)"
+        if [[ -z "$svc_dir" ]]; then
+            svc_dir="$user_home/Servoskull"
+        fi
+        # Update SKULL_NAME inside the service user's .env and settings.json as the
+        # unprivileged service user (never creating root-owned files or following symlinks as root).
+        su -s /bin/sh "$svc_user" -c 'python3 - "$1" "$2" "$3"' _ "$svc_dir/.env" "$user_home/.config/omega7/settings.json" "$target" <<'PY'
+import json, os, pathlib, tempfile, sys
+
+env_path = pathlib.Path(sys.argv[1])
+settings_path = pathlib.Path(sys.argv[2])
+target = sys.argv[3]
+skull_name = "Jax" if target == "jax" else "Omega-7"
+
+def atomic_write_0600(path: pathlib.Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+if env_path.exists() and not env_path.is_symlink():
+    lines = [l for l in env_path.read_text(encoding="utf-8").splitlines() if not l.startswith("SKULL_NAME=")]
+    lines.append(f"SKULL_NAME={target}")
+    atomic_write_0600(env_path, "\n".join(lines) + "\n")
+
+if settings_path.exists() and not settings_path.is_symlink():
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data["SKULL_NAME"] = skull_name
+            atomic_write_0600(settings_path, json.dumps(data, indent=2) + "\n")
+    except Exception:
+        pass
+PY
+        exec systemctl restart "$svc"
+        ;;
+    *)
+        echo "Usage: omega7-ctl {restart <omega7|omega8>|reboot|poweroff|switch-personality <jax|omega7>}" >&2
+        exit 2
+        ;;
+esac

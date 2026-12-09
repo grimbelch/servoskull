@@ -392,9 +392,45 @@ def get_current_game() -> str:
         return "Warhammer 40k"
 
 
-def get_active_tools_for_game(game_name: str) -> list[dict]:
-    """Filter the complete _TOOLS list so that personality restrictions AND
-    game-specific rule/campaign tools are enforced together."""
+# ── Role-based tool authorization ────────────────────────────────────────────
+# Owner (or authenticated web remote): full toolset (high-impact voice actions
+#   still require physical 4-digit eye-code confirmation).
+# Household: conversational, read-only, games, media, AND Home Assistant lights,
+#   switches, and media players (no HA scripts, system admin, memory edits,
+#   camera surveillance, or biometrics).
+# Guest / unknown: conversational, read-only, and tabletop game tools ONLY —
+#   hard-blocked from Home Assistant, memory edits, camera snapshots, pairing,
+#   biometrics, and system commands.
+_OWNER_ONLY_TOOLS = frozenset({
+    "self_update", "reboot_system", "shutdown_system", "switch_personality",
+    "connect_bambu_printer", "set_cast_target", "set_honorific",
+    "refresh_voice_cache", "rebuild_sounds",
+    "set_display_rotation", "rotate_display", "show_display_alignment",
+    "set_audio_sensitivity", "set_wake_word_sensitivity", "set_voice_wait_duration",
+    "set_sleep_schedule", "bluetooth_scan", "bluetooth_connect", "bluetooth_disconnect",
+    "set_voice_output", "cancel_printer_alerts",
+    "remember_fact", "forget_fact", "update_fact",
+    "capture_and_describe_surroundings",
+    "purge_identity", "register_face", "register_voice",
+})
+_HOME_ASSISTANT_TOOLS = frozenset({"home_assistant_states", "home_assistant_control"})
+_HOUSEHOLD_HA_DOMAINS = frozenset({"light", "switch", "media_player"})
+
+
+def _tool_allowed_for_role(name: str, role: str, *, from_web: bool = False) -> bool:
+    """Return True if `role` is permitted to see/invoke tool `name`."""
+    if from_web or role == "owner":
+        return True
+    if name in _OWNER_ONLY_TOOLS:
+        return False
+    if name in _HOME_ASSISTANT_TOOLS:
+        return role == "household"
+    return True
+
+
+def get_active_tools_for_game(game_name: str, *, role: str = "owner", from_web: bool = False) -> list[dict]:
+    """Filter the complete _TOOLS list so that personality restrictions,
+    role-based trust boundaries, AND game-specific tools are enforced together."""
     forbidden_tools = set(config.PERSONALITY.get("forbidden_tools", []))
 
     g_lower = (game_name or "").lower()
@@ -447,6 +483,8 @@ def get_active_tools_for_game(game_name: str) -> list[dict]:
     for t in _TOOLS:
         t_name = t.get("name")
         if t_name in forbidden_tools:
+            continue
+        if not _tool_allowed_for_role(t_name, role, from_web=from_web):
             continue
         if t_name in all_game_specific:
             if t_name in allowed_game_tools:
@@ -1273,11 +1311,51 @@ def _tool_get_bambu_status(i):
         f"- Diagnostic: {errs}"
     )
 
-def _tool_connect_bambu_printer(i):
-    import re
-    import pathlib
+def _apply_bambu_printer_config(ip: str, serial: str, access_code: str) -> str:
+    """Persist validated Bambu printer credentials and restart the monitor."""
     import time
     from core import config, bambu_ctrl
+
+    # Save to disk .env file
+    try:
+        config.set_env_vars(
+            {
+                "BAMBU_PRINTER_IP": ip,
+                "BAMBU_PRINTER_SERIAL": serial,
+                "BAMBU_PRINTER_ACCESS_CODE": access_code,
+            },
+            drop_prefixes=("BAMBU_PRINTER_",),
+        )
+    except Exception as e:
+        print(f"[brain] Warning: could not write printer config to .env: {e}")
+
+    # Update in-memory config
+    config.BAMBU_PRINTER_IP = ip
+    config.BAMBU_PRINTER_SERIAL = serial
+    config.BAMBU_PRINTER_ACCESS_CODE = access_code
+
+    # Connect / restart monitor
+    monitor = bambu_ctrl.get_monitor()
+    if monitor:
+        monitor.stop()
+
+    new_monitor = bambu_ctrl.BambuMonitor()
+    bambu_ctrl._monitor_instance = new_monitor
+    new_monitor.start()
+
+    time.sleep(2.5)
+
+    if new_monitor.connected:
+        return f"Successfully paired and connected to Bambu 3D printer at {ip} (Serial: {serial}). Print telemetry monitoring is active."
+    return (
+        f"Updated printer credentials (IP: {ip}, Serial: {serial}), but background connection timed out. "
+        "Verify the printer is powered on and connected to the local network."
+    )
+
+
+def _tool_connect_bambu_printer(i):
+    import ipaddress
+    import re
 
     raw_ip = str(i.get("ip_address", "") or "").strip()
     raw_serial = str(i.get("serial_number", "") or "").strip()
@@ -1308,45 +1386,33 @@ def _tool_connect_bambu_printer(i):
             "Step 1 of 3: The IP address is missing. Ask the user ONLY for the 3D printer's IP address "
             "(e.g., 'What is the IP address of the 3D printer?'). Do NOT ask for the serial number or access code yet."
         )
+    try:
+        ip = str(ipaddress.IPv4Address(ip))
+    except ValueError:
+        return f"Invalid printer IP address '{raw_ip}'. Please provide a valid IPv4 address."
     if not serial:
         return (
             f"Step 2 of 3: IP address received ({ip}). Confirm the IP address ({ip}) to the user, and ask ONLY "
             f"for the printer's Serial Number (e.g., 'Recorded IP address {ip}. What is the Serial Number of the printer?'). "
             f"Do NOT ask for the access code yet."
         )
+    if not re.fullmatch(r"[A-Z0-9]{6,32}", serial):
+        return "Invalid printer serial number format. Expected 6-32 letters and digits."
     if not access_code:
         return (
             f"Step 3 of 3: IP address ({ip}) and Serial Number ({serial}) received. Confirm the Serial Number ({serial}) "
             f"to the user, and ask ONLY for the printer's Access Code from the touchscreen (e.g., 'Recorded Serial Number {serial}. "
             f"Finally, what is the printer's Access Code?')."
         )
+    if not re.fullmatch(r"[a-z0-9]{6,32}", access_code):
+        return "Invalid printer access code format. Expected 6-32 alphanumeric characters."
 
-    # Save to disk .env file
-    try:
-        config.set_env_vars({"BAMBU_PRINTER_IP": f"{ip}", "BAMBU_PRINTER_SERIAL": f"{serial}", "BAMBU_PRINTER_ACCESS_CODE": f"{access_code}"}, drop_prefixes=("BAMBU_PRINTER_",))
-    except Exception as e:
-        print(f"[brain] Warning: could not write printer config to .env: {e}")
-
-    # Update in-memory config
-    config.BAMBU_PRINTER_IP = ip
-    config.BAMBU_PRINTER_SERIAL = serial
-    config.BAMBU_PRINTER_ACCESS_CODE = access_code
-
-    # Connect / restart monitor
-    monitor = bambu_ctrl.get_monitor()
-    if monitor:
-        monitor.stop()
-
-    new_monitor = bambu_ctrl.BambuMonitor()
-    bambu_ctrl._monitor_instance = new_monitor
-    new_monitor.start()
-
-    time.sleep(2.5)
-
-    if new_monitor.connected:
-        return f"Successfully paired and connected to Bambu 3D printer at {ip} (Serial: {serial}). Print telemetry monitoring is active."
-    else:
-        return f"Updated printer credentials (IP: {ip}, Serial: {serial}, Access Code: {access_code}), but background connection timed out. Verify the printer is powered on and connected to the local network."
+    if not _current_turn_from_web and _CONFIRM_ACTION_CB:
+        return _CONFIRM_ACTION_CB(
+            "connect_bambu_printer",
+            json.dumps({"ip": ip, "serial": serial, "access_code": access_code}),
+        )
+    return _apply_bambu_printer_config(ip, serial, access_code)
 
 
 
@@ -1453,27 +1519,46 @@ def _tool_set_wake_word_sensitivity(i):
 
 
 
-def _tool_set_cast_target(i):
-    import pathlib
+def _apply_cast_target(device_name: str, enabled: bool) -> str:
     from core import config
 
-    device = str(i.get("device_name", "") or "").strip()
-    enabled = i.get("enabled")
-
-    new_device = device or config.GOOGLE_HOME_DEVICE
-    new_enabled = enabled if enabled is not None else config.CAST_ENABLED
-
-    # Save to .env
     try:
-        config.set_env_vars({"GOOGLE_HOME_DEVICE": f"'{new_device}'", "CAST_ENABLED": f"{'true' if new_enabled else 'false'}"})
+        config.set_env_vars(
+            {
+                "GOOGLE_HOME_DEVICE": f"'{device_name}'",
+                "CAST_ENABLED": "true" if enabled else "false",
+            }
+        )
     except Exception as e:
         print(f"[brain] Warning: could not write cast config to .env: {e}")
 
-    config.GOOGLE_HOME_DEVICE = new_device
-    config.CAST_ENABLED = new_enabled
+    config.GOOGLE_HOME_DEVICE = device_name
+    config.CAST_ENABLED = bool(enabled)
 
-    state_str = "enabled" if new_enabled else "disabled"
-    return f"Audio casting updated: Target device set to '{new_device}' ({state_str})."
+    state_str = "enabled" if enabled else "disabled"
+    return f"Audio casting updated: Target device set to '{device_name}' ({state_str})."
+
+
+def _tool_set_cast_target(i):
+    from core import config
+
+    device = str(i.get("device_name", "") or "").strip()
+    if device and (
+        len(device) > 80
+        or any(ch in device for ch in ("\n", "\r", "\x00", "'", '"', "`", "$", ";"))
+    ):
+        return "Invalid cast device name: contains disallowed characters or exceeds 80 characters."
+    enabled = i.get("enabled")
+
+    new_device = device or config.GOOGLE_HOME_DEVICE
+    new_enabled = bool(enabled) if enabled is not None else bool(config.CAST_ENABLED)
+
+    if not _current_turn_from_web and _CONFIRM_ACTION_CB:
+        return _CONFIRM_ACTION_CB(
+            "set_cast_target",
+            json.dumps({"device_name": new_device, "enabled": new_enabled}),
+        )
+    return _apply_cast_target(new_device, new_enabled)
 
 def _tool_remember_fact(i):
     return _memory.remember(str(i.get("fact", "")).strip())
@@ -1618,34 +1703,47 @@ def _tool_set_response_length(i):
 
 
 def _tool_set_honorific(i):
-    honorific = str(i.get("honorific", "")).strip()
+    honorific = " ".join(str(i.get("honorific", "") or "").replace("\x00", "").split())[:40]
+    if not honorific:
+        return "Please specify a valid honorific."
+    if not _current_turn_from_web and _CONFIRM_ACTION_CB:
+        return _CONFIRM_ACTION_CB("set_honorific", honorific)
     return config.set_honorific(honorific)
+
+def _call_maint_cb(cb, from_web: bool) -> str:
+    try:
+        return cb(from_web=from_web)
+    except TypeError:
+        return cb()
+
 
 def _tool_self_update(i):
     if _SELF_UPDATE_CB:
-        return _SELF_UPDATE_CB()
+        return _call_maint_cb(_SELF_UPDATE_CB, _current_turn_from_web)
     return "Self update callback not registered."
 
 def _tool_reboot_system(i):
     if _REBOOT_CB:
-        return _REBOOT_CB()
+        return _call_maint_cb(_REBOOT_CB, _current_turn_from_web)
     return "Reboot callback not registered."
 
 def _tool_shutdown_system(i):
     if _SHUTDOWN_CB:
-        return _SHUTDOWN_CB()
+        return _call_maint_cb(_SHUTDOWN_CB, _current_turn_from_web)
     return "Shutdown callback not registered."
 
 
 def _tool_switch_personality(i):
     target = str(i.get("personality", "")).strip().lower()
-    # Try mapping fuzzy matches via aliases if we had them, but for now just pass through
-    target = target.lower()
-    # Normalize some known variants
+    # Normalize known variants
     if target in ("jack", "jacks", "jex", "jac", "jaxx", "retriever", "dog", "golden retriever"):
         target = "jax"
     elif target in ("omega7", "omega-7", "skull", "servoskull", "servo-skull"):
         target = "omega7"
+    if target not in ("jax", "omega7"):
+        return f"Unknown personality '{target}'. Valid options are 'jax' or 'omega7'."
+    if not _current_turn_from_web and _CONFIRM_ACTION_CB:
+        return _CONFIRM_ACTION_CB("switch_personality", target)
     if _SWITCH_PERSONALITY_CB:
         return _SWITCH_PERSONALITY_CB(target)
     return "Personality switch callback not registered."
@@ -1682,12 +1780,43 @@ _BAD_IDENTITY_NAME = ("Invalid name: identity names may only contain letters, di
                       "and apostrophes (40 characters at most). Nothing was changed.")
 
 
+def _enrollment_requires_eye_code(name_val: str) -> bool:
+    """True if enrolling `name_val` must be gated by the physical 4-digit eye code.
+
+    Triggers whenever `name_val`:
+      1. matches any configured owner name/alias (`is_owner_name`), OR
+      2. already has a biometric profile in EITHER modality (face OR voice), OR
+      3. has a database identity record with a non-guest role (e.g. 'owner'/'household').
+    """
+    if config.is_owner_name(name_val):
+        return True
+    try:
+        row = db.get_identity(name_val)
+        if row and (row.get("role") or "guest") != "guest":
+            return True
+    except Exception:
+        pass
+    try:
+        from core import face_rec
+        if face_rec.has_profile(name_val):
+            return True
+    except Exception:
+        pass
+    try:
+        from core import speaker_id
+        if speaker_id.has_profile(name_val):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _tool_register_face(i):
     name_val = config.canonical_identity_name(i.get("name", ""))
     if not name_val:
         return _BAD_IDENTITY_NAME
-    from core import camera, face_rec
-    if face_rec.has_profile(name_val) and not _current_turn_from_web and _OVERWRITE_FACE_CB:
+    from core import camera
+    if _enrollment_requires_eye_code(name_val) and not _current_turn_from_web and _OVERWRITE_FACE_CB:
         return _OVERWRITE_FACE_CB(name_val)
     return camera.register_face(name_val)
 
@@ -1696,7 +1825,7 @@ def _tool_register_voice(i):
     if not name_val:
         return _BAD_IDENTITY_NAME
     from core import speaker_id
-    if speaker_id.has_profile(name_val) and not _current_turn_from_web and _OVERWRITE_VOICE_CB:
+    if _enrollment_requires_eye_code(name_val) and not _current_turn_from_web and _OVERWRITE_VOICE_CB:
         return _OVERWRITE_VOICE_CB(name_val)
     return speaker_id.register_voice(name_val)
 
@@ -1809,9 +1938,18 @@ if _brain_module and hasattr(_brain_module, 'get_handlers'):
     _TOOL_REGISTRY.update(_brain_module.get_handlers())
 
 
-def _execute_tool(name: str, tool_input: dict) -> str:
-    """Run a single tool call and return its result string. Called by the llm
-    tool-use loop."""
+def _execute_tool(name: str, tool_input: dict, *, role: str = "unknown", from_web: bool = False) -> str:
+    """Run a single tool call after enforcing role-based authorization (fails closed)."""
+    if not _tool_allowed_for_role(name, role, from_web=from_web):
+        if name in _HOME_ASSISTANT_TOOLS:
+            return "Permission denied: Home Assistant controls are restricted to recognized owner and household members."
+        return f"Permission denied: '{name}' requires the recognized owner."
+    if role == "household" and not from_web and name == "home_assistant_control":
+        entity_id = str((tool_input or {}).get("entity_id") or "").strip().lower()
+        action = str((tool_input or {}).get("action") or "").strip().lower()
+        domain = entity_id.split(".", 1)[0] if "." in entity_id else ""
+        if domain not in _HOUSEHOLD_HA_DOMAINS or action == "run":
+            return "Permission denied: household members may only control lights, switches, and media players."
     if name in _TOOL_REGISTRY:
         try:
             return _TOOL_REGISTRY[name](tool_input)
@@ -1941,26 +2079,86 @@ def _art_looks_blank(img) -> bool:
                _flat_fraction(display.fit_to_panel(img))) >= _ART_BLANK_FRACTION
 
 
+def _art_url_allowed(url: str) -> tuple[bool, str | None]:
+    """Validate an artwork URL against SSRF (public http/https hosts only)."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(str(url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        return False, f"disallowed URL scheme '{parsed.scheme}'"
+    if parsed.username or parsed.password:
+        return False, "embedded URL credentials are not allowed"
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "missing hostname"
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".ts.net")):
+        return False, f"internal host '{host}' is blocked"
+    try:
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global:
+            return False, f"non-public IP '{host}' is blocked"
+        return True, None
+    except ValueError:
+        pass
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        # Unresolvable host will fail in requests.get (while letting offline unit tests
+        # that mock requests.get with synthetic hostnames like http://x/... pass).
+        return True, None
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if not ip.is_global:
+            return False, f"host '{host}' resolves to non-public IP {addr}"
+    return True, None
+
+
 def _art_fetch_image(url: str):
-    """Download an image under a size cap. Returns (PIL image, None) or (None, why)."""
+    """Download an image under a size cap and SSRF guard. Returns (PIL image, None) or (None, why)."""
     import requests
     from io import BytesIO
+    from urllib.parse import urljoin
     from PIL import Image
-    with requests.get(url, timeout=8.0, stream=True,
-                      headers={"User-Agent": _ART_UA}) as resp:
-        if resp.status_code != 200:
-            return None, f"the image server answered {resp.status_code}"
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if ctype and not ctype.startswith("image/"):
-            return None, f"that link is {ctype}, not an image"
-        buf = bytearray()
-        for chunk in resp.iter_content(64 * 1024):
-            buf.extend(chunk)
-            if len(buf) > _ART_MAX_BYTES:
-                # Unbounded before: a 40-megapixel piece was read into memory whole
-                # and decoded on the Pi, to be shrunk to 240 px.
-                return None, f"the image is larger than {_ART_MAX_BYTES // (1024 * 1024)} MB"
-    return Image.open(BytesIO(bytes(buf))), None
+
+    current_url = url
+    for _hop in range(4):
+        ok, reason = _art_url_allowed(current_url)
+        if not ok:
+            return None, f"blocked unsafe image URL ({reason})"
+        with requests.get(
+            current_url,
+            timeout=8.0,
+            stream=True,
+            allow_redirects=False,
+            headers={"User-Agent": _ART_UA},
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = (resp.headers.get("Location") or "").strip()
+                if not loc:
+                    return None, f"the image server answered {resp.status_code}"
+                current_url = urljoin(current_url, loc)
+                continue
+            if resp.status_code != 200:
+                return None, f"the image server answered {resp.status_code}"
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if ctype and not ctype.startswith("image/"):
+                return None, f"that link is {ctype}, not an image"
+            buf = bytearray()
+            for chunk in resp.iter_content(64 * 1024):
+                buf.extend(chunk)
+                if len(buf) > _ART_MAX_BYTES:
+                    # Unbounded before: a 40-megapixel piece was read into memory whole
+                    # and decoded on the Pi, to be shrunk to 240 px.
+                    return None, f"the image is larger than {_ART_MAX_BYTES // (1024 * 1024)} MB"
+            return Image.open(BytesIO(bytes(buf))), None
+    return None, "too many image redirects"
 
 
 def _execute_display_art(search_query: str) -> str:
@@ -2169,6 +2367,7 @@ _PURGE_IDENTITY_CB = None
 _OVERWRITE_FACE_CB = None
 _OVERWRITE_VOICE_CB = None
 _FORGET_CARRIED_SPEAKER_CB = None
+_CONFIRM_ACTION_CB = None
 _current_turn_from_web = False
 
 
@@ -2219,6 +2418,11 @@ def register_shutdown_cb(cb):
 def register_switch_personality_cb(cb):
     global _SWITCH_PERSONALITY_CB
     _SWITCH_PERSONALITY_CB = cb
+
+
+def register_confirm_action_cb(cb):
+    global _CONFIRM_ACTION_CB
+    _CONFIRM_ACTION_CB = cb
 
 
 _MOOD_KEYWORDS = {
@@ -2319,11 +2523,14 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
     speaker_ctx = ""
     ident_row = db.get_identity(speaker_name) if speaker_name else None
     is_owner = config.is_owner_name(speaker_name)
-    ident_role = (
-        "owner"
-        if is_owner
-        else ((ident_row.get("role") if ident_row else None) or "guest")
-    )
+    if _current_turn_from_web:
+        ident_role = "owner"
+    elif is_owner:
+        ident_role = "owner"
+    elif speaker_name:
+        ident_role = (ident_row.get("role") if ident_row else None) or "guest"
+    else:
+        ident_role = "unknown"
     ident_honorific = (ident_row.get("honorific") or "").strip() if ident_row else ""
 
     if speaker_name and ident_role == "owner":
@@ -2390,7 +2597,7 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
 
     def _exec(name: str, tool_input: dict) -> str:
         tools_called.append(name)
-        result = _execute_tool(name, tool_input)
+        result = _execute_tool(name, tool_input, role=ident_role, from_web=_current_turn_from_web)
         tool_results[name] = result
         return result
 
@@ -2412,7 +2619,7 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
         long_cache=True,
         history=history_snap,
         user_text=formatted_user_text,
-        tools=get_active_tools_for_game(active_game),
+        tools=get_active_tools_for_game(active_game, role=ident_role, from_web=_current_turn_from_web),
         execute_tool=_exec,
         on_tool_use=on_tool_use,
         slow_tools=_SLOW_TOOLS,
@@ -2502,12 +2709,12 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
         db.append_history("assistant", history_text)
         _load_history()
 
-    # Extract and persist any memorable facts in the background (with speaker attribution)
+    # Extract and persist any memorable facts in the background (owner turns only)
     _memory.store_in_background(
         user_text,
         spoken,
         speaker_name=speaker_name,
-        is_owner=config.is_owner_name(speaker_name),
+        is_owner=(ident_role == "owner"),
     )
 
     return spoken, cmds

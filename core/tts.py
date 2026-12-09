@@ -214,9 +214,13 @@ def synthesize_elevenlabs(text: str) -> bytes:
 
 
 def synthesize_fallback(text: str) -> None:
-    """Last-resort system TTS (ElevenLabs quota exhausted, Piper unavailable)."""
+    """Last-resort system TTS (ElevenLabs quota exhausted, Piper unavailable).
+
+    Passes text on stdin rather than as a positional CLI argument so text
+    beginning with '-' can never be parsed as an option flag.
+    """
     if sys.platform == "darwin":
-        subprocess.run(["say", "-r", "175", text], timeout=60)
+        subprocess.run(["say", "-r", "175"], input=text, text=True, timeout=60)
     elif sys.platform == "win32":
         # Windows SAPI via PowerShell — no extra dependency. Text is piped in on
         # stdin so it needs no shell-quoting or escaping.
@@ -233,7 +237,7 @@ def synthesize_fallback(text: str) -> None:
             timeout=60,
         )
     else:
-        subprocess.run(["espeak", "-s", "150", text], timeout=60)
+        subprocess.run(["espeak", "-s", "150", "--stdin"], input=text, text=True, timeout=60)
 
 
 def _pcm_to_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:

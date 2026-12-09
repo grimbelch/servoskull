@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=__USER__
+UMask=0077
 WorkingDirectory=__HOME__/Servoskull
 EnvironmentFile=-__HOME__/Servoskull/.env
 Environment="HOME=__HOME__"

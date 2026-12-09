@@ -35,7 +35,11 @@ load_dotenv(override=False)
 # OMEGA7_DATA_DIR to another writable path such as /var/lib/omega7.
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 USER_DATA_DIR = pathlib.Path(os.getenv("OMEGA7_DATA_DIR", "~/.config/omega7")).expanduser()
-USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+USER_DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+try:
+    os.chmod(USER_DATA_DIR, 0o700)
+except OSError:
+    pass
 
 def atomic_write(path, data, mode: int | None = None) -> None:
     """Write a file so that a power cut leaves either the old or the new contents,
@@ -81,19 +85,36 @@ def env_file() -> pathlib.Path:
     return repo_env if repo_env.exists() else pathlib.Path("~/.config/omega7/.env").expanduser()
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+
+
 def set_env_vars(values: dict, drop_prefixes: tuple = (), create: bool = True) -> None:
     """Set KEY=value lines in .env (replacing any existing ones for those keys and
     any line starting with a prefix in `drop_prefixes`), atomically and under the
-    env lock so concurrent updates can't lose each other's changes."""
+    env lock so concurrent updates can't lose each other's changes.
+
+    Validates keys and rejects CR/LF/NUL injection so untrusted tool/UI input
+    cannot inject extra KEY=VALUE lines into .env, and enforces 0o600 permissions.
+    """
+    cleaned: dict[str, str] = {}
+    for raw_k, raw_v in values.items():
+        k = str(raw_k)
+        v = str(raw_v)
+        if not _ENV_KEY_RE.fullmatch(k):
+            raise ValueError(f"Invalid .env key: {k!r}")
+        if "\n" in v or "\r" in v or "\x00" in v:
+            raise ValueError(f"Invalid control character in .env value for {k}")
+        cleaned[k] = v
+
     env_path = env_file()
     with _env_lock:
         if not env_path.exists() and not create:
             return
         content = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
-        drop = tuple(f"{k}=" for k in values) + tuple(drop_prefixes)
+        drop = tuple(f"{k}=" for k in cleaned) + tuple(drop_prefixes)
         lines = [l for l in content.splitlines() if not l.startswith(drop)]
-        lines += [f"{k}={v}" for k, v in values.items()]
-        atomic_write(env_path, "\n".join(lines) + "\n", mode=None if env_path.exists() else 0o600)
+        lines += [f"{k}={v}" for k, v in cleaned.items()]
+        atomic_write(env_path, "\n".join(lines) + "\n", mode=0o600)
 
 
 def _update_env_var(key: str, value: str) -> None:
@@ -135,27 +156,44 @@ def identity_name(name) -> str | None:
 
 
 def canonical_identity_name(name, search_dirs: list[pathlib.Path] | None = None) -> str | None:
-    """Validate and canonicalize an identity name so case drift never creates duplicate
-    profiles on case-sensitive filesystems (e.g. 'sean' vs 'Sean').
+    """Validate and canonicalize an identity name so case drift or owner aliases
+    never create duplicate profiles on case-sensitive filesystems (e.g. 'alex' vs
+    'Alex' or full name vs first name / alias).
 
-    Checks existing profile directories first (so an existing directory is never
-    duplicated by differing case), then owner.json, then preserves mixed case
+    Checks existing profile directories first (collapsing any owner-name variant
+    onto an existing owner directory if present), then collapses all owner-name
+    variants to one canonical owner profile name, then preserves mixed case
     (e.g. 'McLeod') while title-casing all-lowercase new names."""
     cleaned = identity_name(name)
     if not cleaned:
         return None
     low = cleaned.lower()
+    owner_match = is_owner_name(cleaned)
 
     dirs = search_dirs if search_dirs is not None else [data_path("faces"), data_path("voices")]
+    owner_dir_match: str | None = None
     for root in dirs:
         try:
             if not root.exists():
                 continue
             for entry in sorted(root.iterdir()):
-                if entry.is_dir() and not entry.name.startswith(".") and entry.name.lower() == low:
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                if entry.name.lower() == low:
                     return entry.name
+                if owner_match and owner_dir_match is None and is_owner_name(entry.name):
+                    owner_dir_match = entry.name
         except OSError:
             continue
+
+    if owner_dir_match is not None:
+        return owner_dir_match
+
+    if owner_match:
+        owner = owner_name()
+        if owner:
+            first = owner.split()[0]
+            return first if first and first.lower() != "master" else owner
 
     owner = str((globals().get("_OWNER_PROFILE") or {}).get("name") or "").strip()
     if owner and owner.lower() == low:

@@ -283,9 +283,25 @@ _PUBLIC_ASSETS = frozenset({
     "/static/icon-512.png",
     "/static/icon-maskable-512.png",
 })
+# Routes permitted unauthenticated ONLY while the appliance is unconfigured (setup wizard).
+_SETUP_GET_PATHS = frozenset({
+    "/",
+    "/api/app.js",
+    "/api/state",
+    "/api/wifi/status",
+    "/api/wifi/scan",
+    "/manifest.webmanifest",
+    "/favicon.svg",
+})
+_SETUP_POST_PATHS = frozenset({
+    "/api/setup/test_key",
+    "/api/setup/save",
+    "/api/wifi/connect",
+    "/api/wifi/hotspot",
+})
 ACCESS_CODE_TTL = 600.0
 ACCESS_CODE_MAX_TRIES = 5
-_SESSION_MAX_AGE = 365 * 24 * 3600
+_SESSION_MAX_AGE = 30 * 24 * 3600  # 30 days
 _MAX_SESSIONS = 50
 _auth_lock = threading.Lock()
 _access_code: str | None = None
@@ -298,8 +314,10 @@ CONFIRM_CODE_TTL = 60.0
 CONFIRM_CODE_MAX_TRIES = 3
 _sessions: dict[str, float] | None = None   # sha256(session key) -> created (epoch s)
 _login_failures: collections.deque = collections.deque()
+_login_failures_by_ip: dict[str, collections.deque] = {}
 _LOGIN_FAILURE_WINDOW = 300.0
 _LOGIN_FAILURE_LIMIT = 10
+_LOGIN_GLOBAL_FAILURE_LIMIT = 40
 _https_enabled = False
 
 
@@ -488,17 +506,76 @@ def _session_valid(key: str) -> bool:
     return created is not None and time.time() - created <= _SESSION_MAX_AGE
 
 
-def _login_locked_out() -> bool:
+def _revoke_session(key: str) -> bool:
+    """Remove a single session token from memory and web_sessions.json."""
+    if not key:
+        return False
+    h = _session_hash(key)
+    with _auth_lock:
+        sessions = _load_sessions()
+        if h not in sessions:
+            return False
+        del sessions[h]
+        config.atomic_write(config.data_path("web_sessions.json"), json.dumps(sessions), mode=0o600)
+        return True
+
+
+def _revoke_all_sessions() -> int:
+    """Revoke every active web session (panic logout / rotate)."""
+    with _auth_lock:
+        sessions = _load_sessions()
+        count = len(sessions)
+        sessions.clear()
+        config.atomic_write(config.data_path("web_sessions.json"), json.dumps(sessions), mode=0o600)
+        return count
+
+
+def _login_locked_out(client_ip: str = "") -> bool:
     now = time.time()
     with _auth_lock:
         while _login_failures and now - _login_failures[0] > _LOGIN_FAILURE_WINDOW:
             _login_failures.popleft()
-        return len(_login_failures) >= _LOGIN_FAILURE_LIMIT
+        if len(_login_failures) >= _LOGIN_GLOBAL_FAILURE_LIMIT:
+            return True
+        if client_ip:
+            dq = _login_failures_by_ip.get(client_ip)
+            if dq is not None:
+                while dq and now - dq[0] > _LOGIN_FAILURE_WINDOW:
+                    dq.popleft()
+                if not dq:
+                    _login_failures_by_ip.pop(client_ip, None)
+                elif len(dq) >= _LOGIN_FAILURE_LIMIT:
+                    return True
+        return False
 
 
-def _record_login_failure() -> None:
+def _record_login_failure(client_ip: str = "") -> None:
+    now = time.time()
     with _auth_lock:
-        _login_failures.append(time.time())
+        _login_failures.append(now)
+        if client_ip:
+            # Cap tracked IPs so a rotating-IP scan cannot grow memory unboundedly.
+            if len(_login_failures_by_ip) >= 256 and client_ip not in _login_failures_by_ip:
+                oldest = min(
+                    _login_failures_by_ip.items(),
+                    key=lambda kv: kv[1][-1] if kv[1] else 0.0,
+                )[0]
+                _login_failures_by_ip.pop(oldest, None)
+            dq = _login_failures_by_ip.setdefault(client_ip, collections.deque())
+            dq.append(now)
+
+
+def _safe_next_path(location: str | None) -> str:
+    """Allow only local relative paths (reject protocol-relative //, backslashes, any control char)."""
+    loc = str(location or "/").strip()
+    if (
+        not loc.startswith("/")
+        or loc.startswith("//")
+        or "\\" in loc
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in loc)
+    ):
+        return "/"
+    return loc
 
 
 _LOGIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -1006,19 +1083,39 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    # ── access control ────────────────────────────────────────────────────────
-    def _is_authenticated(self) -> bool:
-        if not config.is_configured():
-            return True  # first-run setup wizard must work before anyone has the code
+    def end_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        # same-origin keeps same-origin form POSTs (e.g. /login) sending the real
+        # Origin header instead of `Origin: null` while stripping cross-origin referers.
+        self.send_header("Referrer-Policy", "same-origin")
+        if _https_enabled:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+        super().end_headers()
+
+    def _presented_session_token(self) -> str:
         from http.cookies import SimpleCookie
         try:
             cookie = SimpleCookie(self.headers.get("Cookie", ""))
-            if _AUTH_COOKIE in cookie and _session_valid(cookie[_AUTH_COOKIE].value):
-                return True
+            if _AUTH_COOKIE in cookie and cookie[_AUTH_COOKIE].value:
+                return cookie[_AUTH_COOKIE].value
         except Exception:
             pass
         auth = self.headers.get("Authorization", "")
-        return auth.startswith("Bearer ") and _session_valid(auth[7:].strip())
+        if auth.startswith("Bearer "):
+            return auth[7:].strip()
+        return ""
+
+    # ── access control ────────────────────────────────────────────────────────
+    def _is_authenticated(self) -> bool:
+        return _session_valid(self._presented_session_token())
+
+    def _is_setup_route(self, method: str, path: str) -> bool:
+        if method == "GET":
+            return path in _SETUP_GET_PATHS or path.startswith("/static/")
+        if method == "POST":
+            return path in _SETUP_POST_PATHS
+        return False
 
     # Request bodies are capped before any handler reads them (handlers read
     # Content-Length bytes into memory): 10 MB for recorded audio, 1 MB otherwise.
@@ -1044,29 +1141,40 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
         return True
 
     def _is_cross_site(self) -> bool:
-        """True for requests another website caused the browser to send."""
-        if self.headers.get("Sec-Fetch-Site", "") == "cross-site":
+        """True for requests another website or sandboxed null origin caused the browser to send."""
+        sec_fetch = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if sec_fetch == "cross-site":
             return True
         origin = self.headers.get("Origin")
-        if origin and origin != "null":
+        if origin is not None:
+            o = origin.strip().lower()
+            if o == "null" or not o:
+                # Allow privacy-stripped `Origin: null` ONLY when browser fetch metadata
+                # explicitly vouches `Sec-Fetch-Site: same-origin`; reject sandboxed/cross-site.
+                return sec_fetch != "same-origin"
             from urllib.parse import urlparse
             return urlparse(origin).netloc.lower() != (self.headers.get("Host") or "").lower()
         return False
 
-    def _set_auth_cookie_and_redirect(self, location: str) -> None:
-        cookie = f"{_AUTH_COOKIE}={_new_session()}; Path=/; Max-Age={_SESSION_MAX_AGE}; HttpOnly; SameSite=Lax"
+    def _make_session_cookie(self, token: str) -> str:
+        cookie = f"{_AUTH_COOKIE}={token}; Path=/; Max-Age={_SESSION_MAX_AGE}; HttpOnly; SameSite=Lax"
         if _https_enabled:
             cookie += "; Secure"
+        return cookie
+
+    def _set_auth_cookie_and_redirect(self, location: str) -> None:
+        cookie = self._make_session_cookie(_new_session())
         self.send_response(303)
         self.send_header("Set-Cookie", cookie)
-        self.send_header("Location", location if location.startswith("/") and not location.startswith("//") else "/")
+        self.send_header("Location", _safe_next_path(location))
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def _send_login_page(self, status: int = 200, message: str = "", next_path: str = "/") -> None:
         import html
+        safe_next = _safe_next_path(next_path)
         body = (_LOGIN_PAGE.replace("__MESSAGE__", f'<p class="err">{html.escape(message)}</p>' if message else "")
-                .replace("__NEXT__", html.escape(next_path, quote=True))).encode("utf-8")
+                .replace("__NEXT__", html.escape(safe_next, quote=True))).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -1075,16 +1183,18 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _attempt_login(self, code: str, next_path: str) -> None:
-        if _login_locked_out():
-            self._send_login_page(429, "Too many attempts. Wait a few minutes.", next_path)
+        client_ip = str((self.client_address or ("",))[0] or "")
+        safe_next = _safe_next_path(next_path)
+        if _login_locked_out(client_ip):
+            self._send_login_page(429, "Too many attempts. Wait a few minutes.", safe_next)
             return
         if code and _check_access_code(code):
             print("[web] Web remote login succeeded.")
-            self._set_auth_cookie_and_redirect(next_path)
+            self._set_auth_cookie_and_redirect(safe_next)
         else:
-            _record_login_failure()
+            _record_login_failure(client_ip)
             print("[web] Web remote login failed.")
-            self._send_login_page(401, "Access denied.", next_path)
+            self._send_login_page(401, "Access denied.", safe_next)
 
     def _guard(self, method: str) -> bool:
         """Run access control. Returns True if the request was fully handled here."""
@@ -1099,8 +1209,17 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
         if method != "GET" and not self._body_size_ok(path):
             return True
         if path == "/logout":
+            if method != "POST":
+                self._send_json({"error": "POST required for logout"}, 405)
+                return True
+            tok = self._presented_session_token()
+            if tok:
+                _revoke_session(tok)
+            cookie = f"{_AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+            if _https_enabled:
+                cookie += "; Secure"
             self.send_response(303)
-            self.send_header("Set-Cookie", f"{_AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+            self.send_header("Set-Cookie", cookie)
             self.send_header("Location", "/login")
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -1111,36 +1230,38 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
                 length = max(0, min(int(self.headers.get("Content-Length", 0) or 0), 4096))
                 form = _pq(self.rfile.read(length).decode("utf-8", "replace"))
                 self._attempt_login(form.get("code", [""])[0], form.get("next", ["/"])[0])
-            elif "code" in query:
-                self._attempt_login(query["code"][0], query.get("next", ["/"])[0])
             else:
                 self._send_login_page(next_path=query.get("next", ["/"])[0])
             return True
-        if "code" in query and method == "GET":
-            # Login link, e.g. https://omega7:8080/?code=XXXX-XXXX-XXXX-XXXX
-            self._attempt_login(query["code"][0], path)
-            return True
         if method == "GET" and path in _PUBLIC_ASSETS:
             return False
+        if not config.is_configured():
+            if self._is_setup_route(method, path):
+                return False
+            self._send_json({"error": "appliance setup required"}, 403)
+            return True
         if self._is_authenticated():
             return False
         if method == "GET" and not (path.startswith("/api/") or path.startswith("/static/")
                                     or path.startswith("/asset/") or "." in path.rsplit("/", 1)[-1]):
             from urllib.parse import quote
             self.send_response(303)
-            self.send_header("Location", f"/login?next={quote(path)}")
+            self.send_header("Location", f"/login?next={quote(_safe_next_path(path))}")
             self.send_header("Content-Length", "0")
             self.end_headers()
         else:
             self._send_json({"error": "login required"}, 401)
         return True
 
-    def _send_json(self, data: dict, status_code: int = 200) -> None:
+    def _send_json(self, data: dict, status_code: int = 200, extra_headers: dict[str, str] | None = None) -> None:
         try:
             body = json.dumps(data, default=str).encode("utf-8")
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(body)
         except Exception as e:
@@ -1188,9 +1309,13 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         except Exception as e:
+            print(f"[web] Error loading page {relative_path!r}: {e}")
+            body = b"Internal server error"
             self.send_response(500)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(f"Error loading page: {e}".encode("utf-8"))
+            self.wfile.write(body)
 
     def _handle_static(self) -> None:
         """Serve a front-end asset from core/static.
@@ -1202,19 +1327,27 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
         import os
         try:
             rel = self.path.split("?")[0][len("/static/"):]
-            base = os.path.join(os.path.dirname(__file__), "static")
-            target = os.path.abspath(os.path.join(base, rel))
-            if not target.startswith(os.path.abspath(base) + os.sep) or not os.path.isfile(target):
+            base = os.path.realpath(os.path.join(os.path.dirname(__file__), "static"))
+            target = os.path.realpath(os.path.join(base, rel))
+            if not target.startswith(base + os.sep) or not os.path.isfile(target):
                 self.send_response(404)
                 self.end_headers()
                 return
+            ext = target.rsplit(".", 1)[-1].lower() if "." in os.path.basename(target) else ""
             mime = {
                 "css": "text/css; charset=utf-8",
                 "js": "application/javascript; charset=utf-8",
                 "svg": "image/svg+xml",
                 "png": "image/png",
                 "woff2": "font/woff2",
-            }.get(target.rsplit(".", 1)[-1].lower(), "application/octet-stream")
+                "html": "text/html; charset=utf-8",
+                "ico": "image/x-icon",
+                "webmanifest": "application/manifest+json",
+            }.get(ext)
+            if mime is None:
+                self.send_response(404)
+                self.end_headers()
+                return
             with open(target, "rb") as f:
                 data = f.read()
             self.send_response(200)
@@ -1223,28 +1356,37 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(data)
-        except Exception:
+        except Exception as e:
+            print(f"[web] Static asset error: {e}")
             self.send_response(500)
             self.end_headers()
 
     def _handle_rules_image(self) -> None:
         import os
         try:
-            rel_path = self.path.split("?")[0].replace("/rules_images/", "")
-            rules_base = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "games", "wfrp", "rules"))
-            img_path = os.path.abspath(os.path.join(rules_base, rel_path))
-            if not img_path.startswith(rules_base + os.sep) and img_path != rules_base:
+            rel_path = self.path.split("?")[0][len("/rules_images/"):]
+            rules_base = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "games", "wfrp", "rules"))
+            img_path = os.path.realpath(os.path.join(rules_base, rel_path))
+            if not img_path.startswith(rules_base + os.sep):
                 self.send_response(403)
                 self.end_headers()
                 return
-            if os.path.exists(img_path) and os.path.isfile(img_path):
+            ext = os.path.splitext(img_path)[1].lower()
+            mime = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+                ".gif": "image/gif",
+            }.get(ext)
+            if mime is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            if os.path.isfile(img_path):
                 with open(img_path, "rb") as f:
                     body = f.read()
                 self.send_response(200)
-                ext = os.path.splitext(img_path)[1].lower()
-                mime = "image/png"
-                if ext in [".jpg", ".jpeg"]: mime = "image/jpeg"
-                elif ext == ".webp": mime = "image/webp"
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "public, max-age=86400")
@@ -1253,7 +1395,8 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self.send_response(404)
                 self.end_headers()
-        except Exception:
+        except Exception as e:
+            print(f"[web] Rules image error: {e}")
             self.send_response(500)
             self.end_headers()
 
@@ -1272,8 +1415,8 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
         import os
         try:
             rel_path = self.path.split("?")[0]
-            repo_base = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-            games_base = os.path.join(repo_base, "games")
+            repo_base = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
+            games_base = os.path.realpath(os.path.join(repo_base, "games"))
 
             if rel_path.startswith("/asset/"):
                 base = repo_base
@@ -1282,9 +1425,9 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
                 base = games_base
                 rel_path = rel_path.lstrip("/")
 
-            img_path = os.path.abspath(os.path.join(base, rel_path))
+            img_path = os.path.realpath(os.path.join(base, rel_path))
             # Only ever serve artwork out of the games tree, whichever form the
-            # request took.
+            # request took (realpath resolves symlinks before containment check).
             if not img_path.startswith(games_base + os.sep):
                 self.send_response(403)
                 self.end_headers()
@@ -1299,14 +1442,13 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_response(404)
                 self.end_headers()
                 return
-            if os.path.exists(img_path) and os.path.isfile(img_path):
+            if os.path.isfile(img_path):
                 with open(img_path, "rb") as f:
                     data = f.read()
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "public, max-age=86400")
-                self.send_header("X-Content-Type-Options", "nosniff")
                 if ext == "svg":
                     # SVG can carry script; sandbox it if opened directly.
                     self.send_header("Content-Security-Policy", "sandbox")
@@ -1315,7 +1457,8 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self.send_response(404)
                 self.end_headers()
-        except Exception:
+        except Exception as e:
+            print(f"[web] Module image error: {e}")
             self.send_response(500)
             self.end_headers()
 
@@ -1403,6 +1546,15 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
     def _handle_api_state(self) -> None:
+        if not config.is_configured():
+            from core import wifi_provisioner
+            self._send_json({
+                "is_configured": False,
+                "configured": False,
+                "skull_name": config.SKULL_NAME,
+                "wifi": wifi_provisioner.get_status(),
+            })
+            return
         from core import display, temperature, brain
         try:
             disp_state = display.get_state()
@@ -1857,7 +2009,7 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
                 rec["voice_samples"] = int(st.get("samples", 0))
                 rec["voice_templates"] = int(st.get("templates", 0))
             # Only add a placeholder owner row if no DB/enrolled profile already matches
-            # the primary owner (avoids showing both "Sean Speer" and "Sean").
+            # the primary owner (avoids showing both full name and first name).
             owner = config.owner_name()
             if owner and not any(p["is_primary_owner"] for p in merged.values()):
                 _ensure(owner.split()[0] or owner)
@@ -2439,7 +2591,11 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
                 wifi_provisioner.connect_network(data["wifi"]["ssid"], data["wifi"].get("password"))
                 wifi_provisioner.stop_hotspot()
 
-            self._send_json({"status": "ok", "message": "Appliance initialized successfully!"})
+            cookie = self._make_session_cookie(_new_session())
+            self._send_json(
+                {"status": "ok", "message": "Appliance initialized successfully!"},
+                extra_headers={"Set-Cookie": cookie},
+            )
 
             # The name, keys and persona are read at import time across the app, so
             # the process restarts to load them; systemd brings it straight back
@@ -2473,6 +2629,16 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json({"status": "ok" if success else "error", "message": msg})
         except Exception as e:
             self._send_json({"status": "error", "message": str(e)}, 500)
+
+    def _handle_auth_revoke_all(self) -> None:
+        revoked = _revoke_all_sessions()
+        cookie = f"{_AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+        if _https_enabled:
+            cookie += "; Secure"
+        self._send_json(
+            {"ok": True, "revoked": revoked},
+            extra_headers={"Set-Cookie": cookie},
+        )
 
     def _handle_wake(self) -> None:
         request_wake()
@@ -2581,6 +2747,7 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             "/api/biometrics/enroll": self._handle_biometrics_enroll,
             "/api/biometrics/purge": self._handle_biometrics_purge,
             "/api/biometrics/calibrate_tof": self._handle_biometrics_calibrate_tof,
+            "/api/auth/revoke_all": self._handle_auth_revoke_all,
         }
 
         handler = post_routes.get(path_clean)
@@ -2590,6 +2757,36 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_response(404)
         self.end_headers()
+
+def _build_tls_san_and_cn() -> tuple[str, str]:
+    """Build dynamic self-signed TLS SAN & CN from local host/config (no hardcoded domains)."""
+    import ipaddress
+    import re
+    import socket
+
+    hostname = (socket.gethostname() or "omega7").strip()
+    dns_names: list[str] = []
+    ip_addrs: list[str] = ["127.0.0.1"]
+    extra_host = (os.getenv("WEB_TLS_HOST") or config._cfg("WEB_TLS_HOST", "") or "").strip()
+    for cand in (hostname, f"{hostname}.local", "omega7", "omega7.local", extra_host):
+        cand = cand.strip()
+        if not cand or cand in dns_names:
+            continue
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,252}", cand):
+            dns_names.append(cand)
+    try:
+        from core import wifi_provisioner
+        ip_str = (wifi_provisioner.get_status().get("ip") or "").strip()
+        if ip_str:
+            ipaddress.ip_address(ip_str)
+            if ip_str not in ip_addrs:
+                ip_addrs.append(ip_str)
+    except Exception:
+        pass
+    cn = extra_host if (extra_host and extra_host in dns_names) else (f"{hostname}.local" if hostname else "omega7.local")
+    entries = [f"DNS:{d}" for d in dns_names] + [f"IP:{ip}" for ip in ip_addrs]
+    return "subjectAltName=" + ",".join(entries), cn
+
 
 def _run_server(port: int) -> None:
     try:
@@ -2601,37 +2798,39 @@ def _run_server(port: int) -> None:
         # The certificate and private key live with the other per-unit data, never
         # in the code directory: a key next to the source ended up committed to the
         # public repo, so every unit was serving the same (published) private key.
-        config.USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        config.USER_DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         cert_file = str(config.data_path("cert.pem"))
         key_file = str(config.data_path("key.pem"))
 
         if use_https:
             if not os.path.exists(cert_file) or not os.path.exists(key_file):
-                print("[web] Generating self-signed SSL certificate with SAN for secure audio capture context...")
-                try:
-                    san_ext = "subjectAltName=DNS:omega7,DNS:omega7.local,DNS:omega7.panther-firefighter.ts.net,IP:127.0.0.1"
-                    subprocess.run([
-                        "openssl", "req", "-new", "-newkey", "rsa:2048", "-days", "3650",
-                        "-nodes", "-x509", "-keyout", key_file, "-out", cert_file,
-                        "-subj", "/C=US/ST=Mars/L=Mechanicus/O=Adeptus/CN=omega7.panther-firefighter.ts.net",
-                        "-addext", san_ext
-                    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                except Exception as e:
-                    print(f"[web] Failed to generate self-signed certificate: {e}")
-                    use_https = False
-
+                print("[web] Generating self-signed SSL certificate with dynamic SAN for secure audio capture context...")
+                san_ext, cn = _build_tls_san_and_cn()
+                subprocess.run([
+                    "openssl", "req", "-new", "-newkey", "rsa:2048", "-days", "3650",
+                    "-nodes", "-x509", "-keyout", key_file, "-out", cert_file,
+                    "-subj", f"/C=US/ST=Mars/L=Mechanicus/O=Adeptus/CN={cn}",
+                    "-addext", san_ext,
+                ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                os.chmod(key_file, 0o600)
+            except OSError:
+                pass
 
         server = ThreadingHTTPServer(("0.0.0.0", port), WebRequestHandler)
 
-        if use_https and os.path.exists(cert_file) and os.path.exists(key_file):
+        if use_https:
+            if not (os.path.exists(cert_file) and os.path.exists(key_file)):
+                raise RuntimeError("WEB_SERVER_HTTPS=True but TLS cert/key missing; refusing to downgrade to HTTP.")
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.load_cert_chain(certfile=cert_file, keyfile=key_file)
             server.ssl_context = context  # handshakes happen per connection, off the accept loop
             global _https_enabled
             _https_enabled = True
             print(f"[web] Servoskull Web Remote Server running SECURELY on HTTPS port {port}")
         else:
-            print(f"[web] Servoskull Web Remote Server running on HTTP port {port} (insecure context - microphone disabled by browser)")
+            print(f"[web] Servoskull Web Remote Server running on HTTP port {port} (WEB_SERVER_HTTPS=false)")
 
         server.serve_forever()
     except Exception as e:
@@ -5244,7 +5443,7 @@ HTML_CLIENT = """<!DOCTYPE html>
                 <p class="o7-lede">Tell the skull who it serves, so it can address you properly and localise what it reports.</p>
                 <div class="o7-field">
                     <label for="w-master-name">Your name</label>
-                    <input type="text" id="w-master-name" placeholder="e.g. Sean, Sarah">
+                    <input type="text" id="w-master-name" placeholder="e.g. Devon, Morgan">
                 </div>
                 <div class="o7-field">
                     <label for="w-master-honorific">Preferred honorific / title</label>
@@ -5426,7 +5625,7 @@ HTML_CLIENT = """<!DOCTYPE html>
                 </div>
                 <div class="o7-aux-row">
                     <label class="o7-sr" for="new-memory-input">New memory</label>
-                    <input type="text" id="new-memory-input" style="flex: 1 1 260px;" placeholder="e.g. Master Sean prefers black coffee..." onkeydown="if(event.key==='Enter') addMemoryFact()">
+                    <input type="text" id="new-memory-input" style="flex: 1 1 260px;" placeholder="e.g. Master Devon prefers black coffee..." onkeydown="if(event.key==='Enter') addMemoryFact()">
                     <button type="button" class="o7-btn o7-btn-primary" onclick="addMemoryFact()">Commit fact</button>
                 </div>
                 <p class="o7-label" style="color:var(--ink-3)">Explicit facts are remembered verbatim. Auto-extracted facts are what the skull inferred on its own.</p>
@@ -5528,7 +5727,7 @@ HTML_CLIENT = """<!DOCTYPE html>
                 </div>
                 <div class="o7-aux-row">
                     <label class="o7-sr" for="bio-name-input">Identity name</label>
-                    <input type="text" id="bio-name-input" style="flex: 1 1 160px;" placeholder="Name (e.g. Sean, Ally)">
+                    <input type="text" id="bio-name-input" style="flex: 1 1 160px;" placeholder="Name (e.g. Devon, Ally)">
                     <label class="o7-sr" for="bio-role-select">Role</label>
                     <select id="bio-role-select" style="flex: 0 0 130px;">
                         <option value="owner">Owner</option>

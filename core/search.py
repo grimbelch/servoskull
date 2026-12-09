@@ -109,29 +109,11 @@ def get_ip_location() -> tuple[float, float, str] | None:
     if _IP_LOCATION_CACHE["timestamp"] and (now - _IP_LOCATION_CACHE["timestamp"] < 1800) and _IP_LOCATION_CACHE["location"]:
         return _IP_LOCATION_CACHE["lat"], _IP_LOCATION_CACHE["lon"], _IP_LOCATION_CACHE["location"]
 
-    # Try ip-api.com
-    try:
-        req = urllib.request.Request("http://ip-api.com/json/", headers={"User-Agent": "Omega7/1.0"})
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            data = json.loads(resp.read().decode())
-            if data.get("status") == "success" or "lat" in data:
-                lat = float(data["lat"])
-                lon = float(data["lon"])
-                city = data.get("city", "")
-                region = data.get("regionName") or data.get("region", "")
-                country = data.get("country", "")
-                parts = [p for p in (city, region, country) if p]
-                display = ", ".join(parts) if parts else "Local Area"
-                _IP_LOCATION_CACHE.update({"lat": lat, "lon": lon, "location": display, "timestamp": now})
-                return lat, lon, display
-    except Exception as e:
-        print(f"[search] ip-api geolocation failed: {e}")
-
-    # Fallback to ipapi.co
+    # Try ipapi.co over HTTPS first (avoid plaintext HTTP geolocation)
     try:
         req = urllib.request.Request("https://ipapi.co/json/", headers={"User-Agent": "Omega7/1.0"})
         with urllib.request.urlopen(req, timeout=4) as resp:
-            data = json.loads(resp.read().decode())
+            data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
             if "latitude" in data and "longitude" in data:
                 lat = float(data["latitude"])
                 lon = float(data["longitude"])
@@ -144,6 +126,24 @@ def get_ip_location() -> tuple[float, float, str] | None:
                 return lat, lon, display
     except Exception as e:
         print(f"[search] ipapi.co geolocation failed: {e}")
+
+    # Fallback to ipwho.is over HTTPS
+    try:
+        req = urllib.request.Request("https://ipwho.is/", headers={"User-Agent": "Omega7/1.0"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+            if data.get("success", True) and "latitude" in data and "longitude" in data:
+                lat = float(data["latitude"])
+                lon = float(data["longitude"])
+                city = data.get("city", "")
+                region = data.get("region", "")
+                country = data.get("country", "")
+                parts = [p for p in (city, region, country) if p]
+                display = ", ".join(parts) if parts else "Local Area"
+                _IP_LOCATION_CACHE.update({"lat": lat, "lon": lon, "location": display, "timestamp": now})
+                return lat, lon, display
+    except Exception as e:
+        print(f"[search] ipwho.is geolocation failed: {e}")
 
     return None
 
@@ -200,13 +200,23 @@ def get_curated_news() -> str:
     return "\n\n".join(sections)
 
 
+_RSS_MAX_BYTES = 2 * 1024 * 1024
+
+
 def _fetch_guardian_rss(max_items: int = 3) -> str:
-    """Fetch headlines from The Guardian UK RSS feed."""
+    """Fetch headlines from The Guardian UK RSS feed under a size cap and safe XML parser."""
     url = "https://www.theguardian.com/uk/rss"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Omega7/1.0"})
     with urllib.request.urlopen(req, timeout=5) as resp:
-        content = resp.read()
-    import xml.etree.ElementTree as ET
+        content = resp.read(_RSS_MAX_BYTES + 1)
+    if len(content) > _RSS_MAX_BYTES:
+        raise ValueError("RSS feed exceeded 2 MB safety limit")
+    try:
+        from defusedxml import ElementTree as ET
+    except ImportError:
+        if b"<!DOCTYPE" in content.upper() or b"<!ENTITY" in content.upper():
+            raise ValueError("Refused XML containing DTD/ENTITY declaration")
+        import xml.etree.ElementTree as ET
     root = ET.fromstring(content)
     items = []
     for item in root.findall(".//item")[:max_items]:

@@ -386,9 +386,9 @@ def test_web_threading_http_server_uses_bounded_pool():
         t = threading.Thread(target=server.serve_forever, daemon=True)
         t.start()
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=3) as resp:
-            assert resp.status in (200, 401, 404)
+            assert resp.status in (200, 401, 403, 404)
     except urllib.error.HTTPError as e:
-        assert e.code in (200, 401, 404)
+        assert e.code in (200, 401, 403, 404)
     finally:
         server.shutdown()
         server.server_close()

@@ -7,6 +7,16 @@
 .spotify_cache
 # TLS key/cert are generated per unit into USER_DATA_DIR; never commit one.
 *.pem
+# Runtime SQLite databases, Home Assistant tokens/configs, web sessions, BT state
+*.db
+*.db-wal
+*.db-shm
+/home_assistant.json
+/home_assistant.token
+data/home_assistant.*
+*.token
+web_sessions.json
+bluetooth.json
 
 # Python
 .venv/

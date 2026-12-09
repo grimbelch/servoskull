@@ -56,12 +56,14 @@ def test_canonical_identity_name_and_owner_matching(tmp_path, monkeypatch):
 
     faces = tmp_path / "faces"
     voices = tmp_path / "voices"
-    (faces / "sean").mkdir(parents=True)
+    (faces / "devon").mkdir(parents=True)
     voices.mkdir(parents=True)
-    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Sean Speer", "aliases": ["Chief"]})
+    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Devon Mercer", "aliases": ["Chief"]})
 
     # Existing folder spelling takes precedence so case-duplicate folders are never created
-    assert config.canonical_identity_name("Sean", search_dirs=[faces, voices]) == "sean"
+    assert config.canonical_identity_name("Devon", search_dirs=[faces, voices]) == "devon"
+    assert config.canonical_identity_name("Devon Mercer", search_dirs=[faces, voices]) == "devon"
+    assert config.canonical_identity_name("Chief", search_dirs=[faces, voices]) == "devon"
     assert config.canonical_identity_name("alex", search_dirs=[faces, voices]) == "Alex"
     assert config.canonical_identity_name("McLeod", search_dirs=[faces, voices]) == "McLeod"
     assert config.canonical_identity_name("../etc", search_dirs=[faces, voices]) is None
@@ -69,8 +71,8 @@ def test_canonical_identity_name_and_owner_matching(tmp_path, monkeypatch):
     assert config.canonical_identity_name("user", search_dirs=[faces, voices]) is None
 
     # Owner matching accepts full name, first name, and aliases; rejects guests
-    assert config.is_owner_name("Sean Speer") is True
-    assert config.is_owner_name("sean") is True
+    assert config.is_owner_name("Devon Mercer") is True
+    assert config.is_owner_name("devon") is True
     assert config.is_owner_name("Chief") is True
     assert config.is_owner_name("Northri") is False
     assert config.is_owner_name(None) is False
@@ -239,11 +241,11 @@ def test_camera_register_face_nondestructive_failure_and_atomic_swap(tmp_path, m
 def test_camera_vision_prompt_distinguishes_owner_vs_guest(monkeypatch):
     from core import camera, config
 
-    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Sean Speer"})
+    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Devon Mercer"})
     monkeypatch.setattr(config, "SKULL_NAME", "Omega-7")
-    _, owner_prompt = camera._get_vision_prompt("Sean")
+    _, owner_prompt = camera._get_vision_prompt("Devon")
     _, guest_prompt = camera._get_vision_prompt("Northri")
-    assert "master 'Sean'" in owner_prompt
+    assert "master 'Devon'" in owner_prompt
     assert "master" not in guest_prompt.lower()
     assert "Northri" in guest_prompt
 
@@ -473,13 +475,14 @@ def test_memory_guest_cannot_replace_owner_facts(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "_DB_PATH", tmp_path / "state.db")
     monkeypatch.setattr(db, "_local", threading.local())
     db.init_db()
-    db.add_memory_fact("Sean lives in Portland", longterm=False, personality="omega7")
+    db.add_memory_fact("Devon lives in Portland", longterm=False, personality="omega7")
 
+    called = []
     monkeypatch.setattr(
         llm,
         "simple",
-        lambda *_a, **_kw: json.dumps([
-            {"fact": "Alex lives in Seattle", "replaces": ["Sean lives in Portland"]}
+        lambda *_a, **_kw: called.append(1) or json.dumps([
+            {"fact": "Alex lives in Seattle", "replaces": ["Devon lives in Portland"]}
         ]),
     )
     memory.extract_and_store(
@@ -490,8 +493,10 @@ def test_memory_guest_cannot_replace_owner_facts(tmp_path, monkeypatch):
         is_owner=False,
     )
     facts = db.get_memory_facts(longterm=False, personality="omega7")
-    assert "Sean lives in Portland" in facts
-    assert "Alex lives in Seattle" in facts
+    # Wave 2 hardening: non-owners can neither overwrite owner facts nor inject persistent memories.
+    assert "Devon lives in Portland" in facts
+    assert "Alex lives in Seattle" not in facts
+    assert called == []
 
 
 def test_db_word_boundary_purge_and_paired_history_alternation(tmp_path, monkeypatch):

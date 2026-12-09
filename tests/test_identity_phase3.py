@@ -276,7 +276,7 @@ def test_identity_coordinator_tof_departure_fires_callbacks_and_persists_baselin
 def test_db_identities_crud_validation_and_ordering(isolated_db, monkeypatch):
     from core import config
 
-    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Sean Speer", "honorific": "Master"})
+    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Devon Mercer", "honorific": "Master"})
 
     # Rejects invalid / reserved names and invalid roles.
     with pytest.raises(ValueError):
@@ -297,7 +297,7 @@ def test_db_identities_crud_validation_and_ordering(isolated_db, monkeypatch):
     assert r_house["role"] == "household" and r_house["honorific"] == "Lady"
 
     # Owner defaults to 'owner' automatically when role=None.
-    r_owner = isolated_db.upsert_identity("Sean", honorific="Archmagos")
+    r_owner = isolated_db.upsert_identity("Devon", honorific="Archmagos")
     assert r_owner["role"] == "owner" and r_owner["honorific"] == "Archmagos"
 
     # Updating honorific=None preserves existing honorific.
@@ -306,7 +306,7 @@ def test_db_identities_crud_validation_and_ordering(isolated_db, monkeypatch):
 
     # Ordering: owner -> household -> guest.
     rows = isolated_db.list_identities()
-    assert [r["display_name"] for r in rows] == ["Sean", "Ally", "Zara"]
+    assert [r["display_name"] for r in rows] == ["Devon", "Ally", "Zara"]
 
     assert isolated_db.delete_identity("zara") is True
     assert isolated_db.get_identity("Zara") is None
@@ -316,7 +316,7 @@ def test_db_identities_crud_validation_and_ordering(isolated_db, monkeypatch):
 def test_brain_dynamic_roles_time_of_day_greeting_and_purge(isolated_db, monkeypatch):
     from core import brain, config, identity, memory
 
-    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Sean Speer", "honorific": "Master"})
+    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Devon Mercer", "honorific": "Master"})
     monkeypatch.setattr(config, "SKULL_NAME", "Omega-7")
 
     isolated_db.upsert_identity("Ally", role="household", honorific="Lady")
@@ -458,7 +458,7 @@ def web_server(isolated_db, tmp_path, monkeypatch):
 
     monkeypatch.setattr(config, "is_configured", lambda: True)
     monkeypatch.setattr(config, "USER_DATA_DIR", tmp_path)
-    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Sean Speer", "honorific": "Master"})
+    monkeypatch.setattr(config, "_OWNER_PROFILE", {"name": "Devon Mercer", "honorific": "Master"})
     monkeypatch.setattr(web, "_sessions", {})
     web._bio_reset_for_tests()
 
@@ -502,7 +502,7 @@ def test_web_biometrics_auth_guard_and_profiles_api(web_server, monkeypatch):
     port, token = web_server
     from core import speaker_id
 
-    monkeypatch.setattr(speaker_id, "profile_stats", lambda: {"Sean": {"samples": 8, "templates": 24}})
+    monkeypatch.setattr(speaker_id, "profile_stats", lambda: {"Devon": {"samples": 8, "templates": 24}})
 
     # Unauthenticated API calls are blocked (401).
     st, _ = _http_req(port, "GET", "/api/biometrics")
@@ -525,16 +525,16 @@ def test_web_biometrics_auth_guard_and_profiles_api(web_server, monkeypatch):
     # Reserved / bad names rejected with 400; primary owner cannot be demoted from 'owner'.
     st, body = _http_req(port, "POST", "/api/biometrics/profile", token=token, body={"name": "Unknown", "role": "guest"})
     assert st == 400 and body["ok"] is False
-    st, body = _http_req(port, "POST", "/api/biometrics/profile", token=token, body={"name": "Sean", "role": "guest"})
+    st, body = _http_req(port, "POST", "/api/biometrics/profile", token=token, body={"name": "Devon", "role": "guest"})
     assert st == 400 and "primary owner" in body["error"].lower()
 
     st, body = _http_req(port, "GET", "/api/biometrics", token=token)
     assert st == 200 and body["ok"] is True
     by_name = {p["name"]: p for p in body["profiles"]}
-    assert "Sean Speer" not in by_name  # no duplicate owner row alongside "Sean"
-    assert by_name["Sean"]["voice_samples"] == 8
-    assert by_name["Sean"]["voice_templates"] == 24
-    assert by_name["Sean"]["is_primary_owner"] is True
+    assert "Devon Mercer" not in by_name  # no duplicate owner row alongside "Devon"
+    assert by_name["Devon"]["voice_samples"] == 8
+    assert by_name["Devon"]["voice_templates"] == 24
+    assert by_name["Devon"]["is_primary_owner"] is True
     assert by_name["Ally"]["role"] == "household" and by_name["Ally"]["honorific"] == "Lady"
 
 

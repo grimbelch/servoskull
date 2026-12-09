@@ -14,9 +14,10 @@ Supports a pluggable embedder via config.FACE_EMBEDDER:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 import os
 import pathlib
-import pickle
 import tempfile
 import threading
 import time
@@ -37,12 +38,16 @@ _REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
 
 # Directories & model assets
 FACES_DIR = pathlib.Path(config.data_path("faces"))
-MODEL_PATH = FACES_DIR / "face_model.pkl"
+MODEL_PATH = FACES_DIR / "face_embeddings.npz"
+_LEGACY_PKL_PATH = FACES_DIR / "face_model.pkl"
 MODEL_DIR = pathlib.Path(config.data_path("models"))
 
 _BUNDLED_SFACE_PATH = _REPO_DIR / "models" / "face_recognition_sface_2021dec.onnx"
 SFACE_MODEL_PATH = _BUNDLED_SFACE_PATH if _BUNDLED_SFACE_PATH.exists() else (MODEL_DIR / "face_recognition_sface_2021dec.onnx")
-SFACE_MODEL_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx"
+# Pinned immutable commit in opencv/opencv_zoo + exact SHA-256 verification.
+SFACE_MODEL_URL = "https://github.com/opencv/opencv_zoo/raw/ba91a3b91d00d76e86540d4013f944bd6b514e39/models/face_recognition_sface/face_recognition_sface_2021dec.onnx"
+_SFACE_SHA256 = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+_SFACE_MAX_BYTES = 50 * 1024 * 1024
 
 _YUNET_MODEL_PATH = _REPO_DIR / "face_detection_yunet_2023mar.onnx"
 
@@ -136,7 +141,7 @@ def active_embedder_name() -> str:
 
 
 def ensure_model_exists() -> pathlib.Path:
-    """Return a readable SFace ONNX path, downloading atomically only if missing."""
+    """Return a readable SFace ONNX path, downloading atomically with SHA-256 & size cap only if missing."""
     target = _resolve_sface_path()
     if target.exists():
         return target
@@ -148,12 +153,24 @@ def ensure_model_exists() -> pathlib.Path:
         os.close(fd)
         response = requests.get(SFACE_MODEL_URL, stream=True, timeout=30)
         response.raise_for_status()
+        hasher = hashlib.sha256()
+        total = 0
         with tmp_path.open("wb") as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                if chunk:
-                    f.write(chunk)
+            for chunk in response.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > _SFACE_MAX_BYTES:
+                    raise ValueError(f"SFace model download exceeded {_SFACE_MAX_BYTES} byte safety cap")
+                hasher.update(chunk)
+                f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        digest = hasher.hexdigest().lower()
+        if digest != _SFACE_SHA256:
+            raise ValueError(f"SFace SHA-256 mismatch: expected {_SFACE_SHA256}, got {digest}")
         os.replace(tmp_path, target)
-        print(f"[face_rec] SFace model downloaded to {target}.")
+        print(f"[face_rec] SFace model downloaded & verified to {target}.")
         return target
     except Exception as e:
         print(f"[face_rec] Failed to download SFace model: {e}")
@@ -425,21 +442,70 @@ def _get_embedding(aligned_bgr_112: np.ndarray) -> tuple[np.ndarray | None, str]
 
 
 def _atomic_save_model(payload: dict) -> None:
+    """Persist face embeddings as an atomic, pickle-free 0o600 `.npz` archive."""
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".face_model_", suffix=".pkl.tmp", dir=str(MODEL_PATH.parent))
+    arrays: dict[str, np.ndarray] = {}
+    profiles_meta: list[dict] = []
+    for idx, (name, vecs) in enumerate(sorted((payload.get("profiles") or {}).items())):
+        mat = np.stack([np.asarray(v, dtype=np.float32).ravel() for v in vecs], axis=0)
+        key = f"face_{idx}"
+        arrays[key] = mat
+        profiles_meta.append({"name": name, "key": key, "count": int(mat.shape[0]), "dim": int(mat.shape[1])})
+    meta = {
+        "model_version": int(payload.get("model_version", MODEL_VERSION)),
+        "embedder": str(payload.get("embedder", active_embedder_name())),
+        "profiles": profiles_meta,
+    }
+    arrays["__meta__"] = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".face_model_", suffix=".npz.tmp", dir=str(MODEL_PATH.parent))
     tmp_path = pathlib.Path(tmp_name)
     try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
         with os.fdopen(fd, "wb") as f:
-            pickle.dump(payload, f)
+            np.savez(f, **arrays)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, MODEL_PATH)
+        # Clean up any legacy pickle archive once migrated to pickle-free .npz.
+        legacy = MODEL_PATH.parent / "face_model.pkl"
+        if legacy != MODEL_PATH and legacy.exists():
+            try:
+                legacy.unlink(missing_ok=True)
+            except OSError:
+                pass
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
         except Exception:
             pass
         raise
+
+
+def _read_gallery_archive(path: pathlib.Path) -> tuple[dict, dict[str, list[np.ndarray]]]:
+    """Read `(meta, profiles)` from a pickle-free `.npz` archive (allow_pickle=False)."""
+    with np.load(path, allow_pickle=False) as archive:
+        if "__meta__" not in archive:
+            raise ValueError("missing __meta__ entry in face embeddings archive")
+        meta = json.loads(archive["__meta__"].tobytes().decode("utf-8"))
+        loaded: dict[str, list[np.ndarray]] = {}
+        for entry in meta.get("profiles") or []:
+            name = str(entry.get("name") or "").strip()
+            key = str(entry.get("key") or "")
+            if not name or key not in archive:
+                continue
+            mat = np.asarray(archive[key], dtype=np.float32)
+            if mat.ndim == 1:
+                mat = mat[np.newaxis, :]
+            if mat.ndim != 2 or mat.shape[0] == 0:
+                continue
+            clean = [v for v in (_l2_normalize(row) for row in mat) if v is not None]
+            if clean:
+                loaded[name] = clean
+    return meta, loaded
 
 
 def _has_enrollment_images() -> bool:
@@ -477,11 +543,11 @@ def _trigger_background_retrain(reason: str) -> None:
 
 
 def load_model(allow_background_retrain: bool = True) -> bool:
-    """Load trained face embeddings from disk. Returns True on success.
+    """Load trained face embeddings from pickle-free `.npz` on disk. Returns True on success.
 
-    If the model file is stale (old version or switched FACE_EMBEDDER) or corrupt,
-    kicks off a background retrain from raw enrollment photos rather than blocking
-    startup/import.
+    Never executes pickle deserialization. If `.npz` is missing (including when upgrading
+    from a legacy `face_model.pkl`), stale, or corrupt, kicks off a background retrain
+    from raw enrollment photos rather than blocking startup/import.
     """
     global _embeddings_db, _loaded_embedder, _retrain_attempted, _failed_model_sig
     with _db_lock:
@@ -489,6 +555,9 @@ def load_model(allow_background_retrain: bool = True) -> bool:
             _embeddings_db = {}
             _loaded_embedder = None
             _failed_model_sig = None
+            if allow_background_retrain and not _retrain_attempted and _has_enrollment_images():
+                _retrain_attempted = True
+                _trigger_background_retrain("migrating/initializing pickle-free face embeddings")
             return False
         want_embedder = active_embedder_name()
         try:
@@ -499,8 +568,7 @@ def load_model(allow_background_retrain: bool = True) -> bool:
         if sig is not None and sig == _failed_model_sig:
             return False
         try:
-            with MODEL_PATH.open("rb") as f:
-                saved = pickle.load(f)
+            meta, loaded = _read_gallery_archive(MODEL_PATH)
         except Exception as e:
             print(f"[face_rec] Failed to load model ({e}).")
             _embeddings_db = {}
@@ -508,21 +576,15 @@ def load_model(allow_background_retrain: bool = True) -> bool:
             _failed_model_sig = sig
             if allow_background_retrain and not _retrain_attempted and _has_enrollment_images():
                 _retrain_attempted = True
-                _trigger_background_retrain("corrupt model file")
+                _trigger_background_retrain("corrupt or legacy model file")
             return False
 
         if (
-            isinstance(saved, dict)
-            and saved.get("model_version") == MODEL_VERSION
-            and saved.get("embedder") == want_embedder
-            and isinstance(saved.get("profiles"), dict)
+            isinstance(meta, dict)
+            and meta.get("model_version") == MODEL_VERSION
+            and meta.get("embedder") == want_embedder
         ):
-            normalized: dict[str, list[np.ndarray]] = {}
-            for name, vecs in saved["profiles"].items():
-                clean = [v for v in (_l2_normalize(x) for x in vecs) if v is not None]
-                if clean:
-                    normalized[name] = clean
-            _embeddings_db = normalized
+            _embeddings_db = loaded
             _loaded_embedder = want_embedder
             _failed_model_sig = None
             print(
@@ -531,7 +593,7 @@ def load_model(allow_background_retrain: bool = True) -> bool:
             )
             return bool(_embeddings_db)
 
-        # Legacy unversioned dict or switched embedder backend.
+        # Legacy unversioned archive or switched embedder backend.
         _embeddings_db = {}
         _loaded_embedder = None
         _failed_model_sig = sig
@@ -777,6 +839,9 @@ def train() -> str:
                 _failed_model_sig = None
                 try:
                     MODEL_PATH.unlink(missing_ok=True)
+                    legacy = MODEL_PATH.parent / "face_model.pkl"
+                    if legacy != MODEL_PATH:
+                        legacy.unlink(missing_ok=True)
                 except Exception as e:
                     print(f"[face_rec] Could not remove empty face model: {e}")
             return "No face images found in the database. Biometric face store cleared."

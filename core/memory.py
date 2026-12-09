@@ -22,6 +22,14 @@ Return [] if nothing new or memorable was said. \
 Return ONLY the JSON array — no explanation, no markdown."""
 
 _MAX_FACTS = 150
+_MAX_FACT_CHARS = 250
+_MIN_FORGET_QUERY_CHARS = 3
+_MAX_FORGET_MATCHES = 3
+
+
+def _clean_fact_text(text: str) -> str:
+    cleaned = " ".join(str(text or "").replace("\x00", "").split())
+    return cleaned[:_MAX_FACT_CHARS].strip()
 
 # ── Long-term explicit memory (only changes on direct user instruction) ────────
 
@@ -30,6 +38,9 @@ def load_longterm(personality: str | None = None) -> list[str]:
 
 def remember(fact: str, personality: str | None = None) -> str:
     """Add a fact to long-term memory. Returns confirmation string."""
+    fact = _clean_fact_text(fact)
+    if not fact:
+        return "Cannot store an empty fact."
     p = personality or config.get_personality_key()
     facts = load_longterm(personality=p)
     if fact.lower() in {f.lower() for f in facts}:
@@ -38,14 +49,24 @@ def remember(fact: str, personality: str | None = None) -> str:
     print(f"[memory] Longterm stored ({p}): {fact!r}")
     return f"Committed to long-term memory: {fact}"
 
-def forget(query: str, personality: str | None = None) -> str:
-    """Remove the fact most closely matching query. Returns confirmation string."""
+def forget(query: str, personality: str | None = None, *, force: bool = False) -> str:
+    """Remove facts matching query. Refuses overly broad wipes unless force=True."""
     p = personality or config.get_personality_key()
     facts = load_longterm(personality=p)
-    q = query.lower()
+    q = (query or "").strip().lower()
+    if len(q) < _MIN_FORGET_QUERY_CHARS:
+        return (
+            f"Refused: forget query must be at least {_MIN_FORGET_QUERY_CHARS} characters "
+            "to prevent accidental mass erasure."
+        )
     matches = [f for f in facts if q in f.lower()]
     if not matches:
         return f"No long-term memory found matching: {query}"
+    if len(matches) > _MAX_FORGET_MATCHES and not force:
+        return (
+            f"Refused: '{query}' matches {len(matches)} facts (limit {_MAX_FORGET_MATCHES}). "
+            "Be more specific so memories are not wiped in bulk."
+        )
     for m in matches:
         db.remove_memory_fact(m, longterm=True, personality=p)
     removed = "; ".join(matches)
@@ -54,12 +75,19 @@ def forget(query: str, personality: str | None = None) -> str:
 
 def update(query: str, new_fact: str, personality: str | None = None) -> str:
     """Replace the fact matching query with new_fact. Returns confirmation string."""
+    new_fact = _clean_fact_text(new_fact)
+    if not new_fact:
+        return "Cannot update to an empty fact."
     p = personality or config.get_personality_key()
     facts = load_longterm(personality=p)
-    q = query.lower()
+    q = (query or "").strip().lower()
+    if len(q) < _MIN_FORGET_QUERY_CHARS:
+        return f"Refused: update query must be at least {_MIN_FORGET_QUERY_CHARS} characters."
     matches = [f for f in facts if q in f.lower()]
     if not matches:
         return f"No long-term memory found matching: {query}. Use remember_fact to add it as new."
+    if len(matches) > _MAX_FORGET_MATCHES:
+        return f"Refused: '{query}' matches {len(matches)} facts; narrow the query first."
     for m in matches:
         db.update_memory_fact(m, new_fact, longterm=True, personality=p)
     print(f"[memory] Longterm updated ({p}): {matches} → {new_fact!r}")
@@ -91,7 +119,13 @@ def extract_and_store(
     speaker_name: str | None = None,
     is_owner: bool = True,
 ) -> None:
-    """Extract memorable facts from one exchange and merge into memory. Runs in background."""
+    """Extract memorable facts from one exchange and merge into memory. Runs in background.
+
+    Only owner turns may mutate persisted memory so guests or unknown voices
+    cannot poison or overwrite long-term context.
+    """
+    if not is_owner:
+        return
     p = personality or config.get_personality_key()
     try:
         existing = load(personality=p)
@@ -121,12 +155,17 @@ def extract_and_store(
         new_items: list[tuple[str, list[str]]] = []
         for it in items:
             if isinstance(it, str):
-                new_items.append((it, []))
+                cleaned = _clean_fact_text(it)
+                if cleaned:
+                    new_items.append((cleaned, []))
             elif isinstance(it, dict) and isinstance(it.get("fact"), str):
+                cleaned = _clean_fact_text(it["fact"])
+                if not cleaned:
+                    continue
                 # Hard guardrail in code: guests and unknown speakers can NEVER delete
                 # or overwrite existing facts via "replaces".
                 replaces = [r for r in (it.get("replaces") or []) if isinstance(r, str)] if is_owner else []
-                new_items.append((it["fact"], replaces))
+                new_items.append((cleaned, replaces))
         
         if not new_items:
             return
@@ -180,6 +219,8 @@ def store_in_background(
     is_owner: bool = True,
 ) -> None:
     global _worker_started
+    if not is_owner:
+        return
     if len(user_text.split()) < _MIN_WORDS_FOR_EXTRACTION or not assistant_text.strip():
         return
     p = personality or config.get_personality_key()

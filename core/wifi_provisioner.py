@@ -154,20 +154,39 @@ def scan_networks() -> list[dict]:
     return networks
 
 
+def _validate_ssid(ssid: str) -> tuple[str | None, str | None]:
+    """Validate Wi-Fi SSID (reject empty, leading '-', control chars, >32 UTF-8 bytes)."""
+    cleaned = (ssid or "").strip()
+    if not cleaned:
+        return None, "SSID cannot be empty."
+    if cleaned.startswith("-"):
+        return None, "SSID cannot start with '-'."
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None, "SSID contains disallowed control characters."
+    if len(cleaned.encode("utf-8")) > 32:
+        return None, "SSID exceeds 32-byte Wi-Fi limit."
+    return cleaned, None
+
+
 def connect_network(ssid: str, password: str | None = None) -> tuple[bool, str]:
     """Attempt to connect wlan0 to the specified Wi-Fi network using NetworkManager."""
-    if not ssid or not ssid.strip():
-        return False, "SSID cannot be empty."
+    cleaned_ssid, err = _validate_ssid(ssid)
+    if err or not cleaned_ssid:
+        return False, err or "Invalid SSID."
+    ssid = cleaned_ssid
 
-    ssid = ssid.strip()
+    pwd = (password or "").strip()
+    if pwd and any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pwd):
+        return False, "Wi-Fi password contains disallowed control characters."
+
     # Connect through a profile of our own ("omega7-<ssid>") so saved profiles — the
     # home network in particular — are never modified or deleted. A stale profile of
     # ours is replaced; if the attempt fails, only the profile we just made is
     # removed and NetworkManager falls back to the previously known networks.
     profile = f"{_PROFILE_PREFIX}{ssid}"[:64]
     cmd = ["nmcli", "device", "wifi", "connect", ssid, "name", profile]
-    if password and password.strip():
-        cmd.extend(["password", password.strip()])
+    if pwd:
+        cmd.extend(["password", pwd])
 
     try:
         with _wifi_lock:
@@ -196,7 +215,13 @@ def start_hotspot(ssid: str = SETUP_SSID, password: str | None = None) -> tuple[
     """Start the WPA2 setup hotspot on wlan0 with a fresh random password (shown on the
     eye by the caller; never a fixed, published one)."""
     global _hotspot_password
+    cleaned_ssid, err = _validate_ssid(ssid)
+    if err or not cleaned_ssid:
+        return False, err or "Invalid hotspot SSID."
+    ssid = cleaned_ssid
     password = password or _new_hotspot_password()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in password):
+        return False, "Hotspot password contains disallowed control characters."
     _hotspot_password = password
     cmd = ["nmcli", "device", "wifi", "hotspot", "ifname", "wlan0", "ssid", ssid, "password", password]
 
