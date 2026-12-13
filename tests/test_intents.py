@@ -53,6 +53,36 @@ def test_screensaver_by_name_or_mention():
     assert intents.screensaver("what is a screensaver", ctx) is None
 
 
+@pytest.mark.parametrize("text", [
+    "Play DOOM!", "Omega 7, can you play Doom please?", "start a game of Doom",
+    "Servo-skull, play Doom", "O7, play some Doom",
+    "let's play doom", "run doom on your eye", "play doom and narrate it",
+])
+def test_doom_on_request(text):
+    assert intents.doom(text, Context()).args == {"action": "start", "narrate": True}
+
+
+def test_doom_control_and_quiet_play():
+    playing = Context(doom_running=True)
+    assert intents.doom("play doom quietly", Context()).args == {"action": "start", "narrate": False}
+    for text in ("stop Doom", "quit playing doom", "stop playing", "stop the game"):
+        assert intents.doom(text, playing).args == {"action": "stop"}
+    assert intents.doom("stop narrating", playing).args == {"action": "mute"}
+    assert intents.doom("resume commentary", playing).args == {"action": "unmute"}
+    assert intents.doom("stop the game", Context(game_running=True)) is None
+    assert intents.doom("stop playing", Context()) is None
+    assert intents.doom("resume commentary", Context()) is None
+
+
+@pytest.mark.parametrize("text", [
+    "play doom metal", "play the Doom soundtrack", "play Doom on Spotify",
+    "do you play doom?", "don't play doom", "stop playing music",
+    "play the doom screensaver", "tell me about doom", "play Bard's Tale",
+])
+def test_doom_does_not_claim_unrelated_requests(text):
+    assert intents.doom(text, Context(doom_running=True)) is None
+
+
 def test_bards_tale_start_and_stop():
     assert intents.bards_tale("let's play bard's tale", Context()).args == {"action": "start", "new": False}
     assert intents.bards_tale("start a new game of bards tale", Context()).args == {"action": "start", "new": True}

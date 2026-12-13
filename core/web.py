@@ -1798,29 +1798,38 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             _MJPEG_SEM.release()
 
     def _handle_game_status(self) -> None:
-        """GET /api/game/status — current Bard's Tale agent state."""
+        """GET /api/game/status — current player or the idle Bard's Tale save status."""
         try:
-            from games.bardstale import agent as _bt_agent
-            self._send_json(_bt_agent.get_status())
+            from games import console
+            agent = console.current()
+            if agent is None:
+                from games.bardstale import agent
+            self._send_json(agent.get_status())
         except Exception as e:
             self._send_json({"running": False, "error": str(e)})
 
     def _handle_game_start(self) -> None:
-        """POST /api/game/start {"new": bool} — Omega-7 starts playing (resumes by default)."""
+        """Start Bard's Tale by default, or Doom on an explicit game selection."""
         try:
             data = self._read_json() or {}
-            from games.bardstale import agent as _bt_agent
-            from core import display as _disp
-            # The running service is `python -m core.main` (__main__); importing
-            # core.main would load a second copy with its own speech lock.
-            _main = sys.modules.get("__main__")
-            if not hasattr(_main, "_game_narrate"):
-                import core.main as _main
-            problem = _bt_agent.start(_main._game_narrate, new_game=bool(data.get("new")))
+            from games import console
+            name = data.get("game", "bardstale")
+            if name == "doom":
+                from games.doom import agent
+                problem = console.start(agent, narrate=data.get("narrate", True) is True)
+            elif name == "bardstale":
+                from games.bardstale import agent
+                # Reuse the running service's speech lock.
+                _main = sys.modules.get("__main__")
+                if not hasattr(_main, "_game_narrate"):
+                    import core.main as _main
+                problem = console.start(agent, _main._game_narrate, new_game=bool(data.get("new")))
+            else:
+                self._send_json({"ok": False, "error": "Unknown game"}, 400)
+                return
             if problem:
                 self._send_json({"ok": False, "error": problem}, 400)
                 return
-            _disp.start_game_display()
             self._send_json({"ok": True})
         except Exception as e:
             import traceback
@@ -1828,12 +1837,10 @@ class WebRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(e)}, 500)
 
     def _handle_game_stop(self) -> None:
-        """POST /api/game/stop — stop playing (progress is saved)."""
+        """POST /api/game/stop — stop the active player."""
         try:
-            from games.bardstale import agent as _bt_agent
-            from core import display as _disp
-            _bt_agent.stop()
-            _disp.stop_game_display()
+            from games import console
+            console.stop()
             self._send_json({"ok": True})
         except Exception as e:
             self._send_json({"ok": False, "error": str(e)}, 500)

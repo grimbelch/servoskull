@@ -39,6 +39,7 @@ class Announcement:
     bypass_silent: bool = field(default=False, compare=False)  # speak even in silent mode
     skip_if_music: bool = field(default=False, compare=False)  # drop if Spotify is playing
     then: Callable[[], None] | None = field(default=None, compare=False)  # runs after delivery
+    still_valid: Callable[[], bool] | None = field(default=None, compare=False)
 
 
 _heap: list[Announcement] = []
@@ -78,7 +79,8 @@ def _evict_lowest_priority_locked() -> None:
 def announce(text: str | None = None, *, wav: bytes | None = None, priority: int = NOTICE,
              source: str = "", ping: str | None = None, duck_music: bool = True,
              bypass_silent: bool = False, skip_if_music: bool = False,
-             then: Callable[[], None] | None = None) -> Announcement:
+             then: Callable[[], None] | None = None,
+             still_valid: Callable[[], bool] | None = None) -> Announcement:
     """Queue something for the main loop to say and wake it if it is idle."""
     global _seq
     if text is None and wav is None:
@@ -87,7 +89,7 @@ def announce(text: str | None = None, *, wav: bytes | None = None, priority: int
         _seq += 1
         ann = Announcement(priority=priority, seq=_seq, text=text, wav=wav, source=source, ping=ping,
                            duck_music=duck_music, bypass_silent=bypass_silent,
-                           skip_if_music=skip_if_music, then=then)
+                           skip_if_music=skip_if_music, then=then, still_valid=still_valid)
         heapq.heappush(_heap, ann)
         _evict_lowest_priority_locked()
         wakeup = _wakeup

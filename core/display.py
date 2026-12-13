@@ -24,6 +24,7 @@ import time
 from core import config
 from core import dice_faces
 from core import dice3d
+from games import console
 import importlib
 
 _persona_key = config.get_personality_key() if hasattr(config, "get_personality_key") else config.SKULL_NAME.lower().replace("-", "")
@@ -100,9 +101,6 @@ _showing_custom_image = False
 _custom_image = None
 _custom_image_expiry = 0.0
 _custom_image_seq = 0      # bumped per new custom image, so an unchanged one isn't re-sent
-
-# Autonomous game display — set while a games.bardstale agent is running
-_showing_game = False
 
 _showing_update_progress = False
 _update_progress_percent = 0.0
@@ -1462,7 +1460,7 @@ def _loop():
 def _render_loop():
     global _rolling_die, _die_step, _showing_omnissiah_glyph, _showing_custom_image, _custom_image, _custom_image_expiry
     global _custom_reveal_src
-    global _showing_alignment, _alignment_until, _showing_game
+    global _showing_alignment, _alignment_until
     global _last_activity_time, _active_idle_anim, _custom_idle_expiry, _requested_idle_anim, _skip_return_shuffle
     bezel = _make_bezel()
     mask = _make_iris_mask()
@@ -1524,6 +1522,7 @@ def _render_loop():
         news_fetch_active = _fetching_news or (now < _news_fetch_until)
         image_retrieval_active = _retrieving_image or (now < _image_retrieval_until)
 
+        game = console.current()
         # Update last activity time if active
         is_active = (
             _showing_omnissiah_glyph
@@ -1537,7 +1536,7 @@ def _render_loop():
             or image_retrieval_active
             or _visualizing_music
             or _showing_custom_image
-            or _showing_game
+            or game is not None
             or _speaking
             or _thinking
         )
@@ -1727,7 +1726,7 @@ def _render_loop():
             pace(config.DISPLAY_FPS)
             continue
 
-        if _visualizing_music and not _speaking and not _thinking:
+        if _visualizing_music and not _speaking and not _thinking and game is None:
             try:
                 _blit(_render_music_frame(bezel, mask, now))
             except Exception as e:
@@ -1735,14 +1734,10 @@ def _render_loop():
             pace(config.DISPLAY_FPS)
             continue
 
-        if _showing_game:
+        if game is not None:
             try:
-                from games.bardstale import agent as _bt_agent
-                if _bt_agent.is_running():
-                    key, frame = _bt_agent.eye_frame()
-                    _blit_static(("game", key), lambda: frame)
-                else:  # the game ended on its own (time limit, error)
-                    _showing_game = False
+                key, frame = game.eye_frame()
+                _blit_static(("game", game, key), lambda: frame)
             except Exception as e:
                 _render_error("game frame", e)
             pace(config.DISPLAY_FPS)
@@ -2447,30 +2442,24 @@ def cleanup() -> None:
     _available = False
 
 
-def start_game_display() -> None:
-    """Tell the display loop to show live Bard's Tale game frames."""
-    global _showing_game
-    _showing_game = True
+def game_changed() -> None:
+    """Wake the panel when a game starts or stops, including during panel sleep."""
+    global _custom_idle_expiry, _requested_idle_anim
+    _custom_idle_expiry = 0.0
+    _requested_idle_anim = None
     _poke()
-
-
-def stop_game_display() -> None:
-    """Stop showing game frames; display returns to normal iris rendering."""
-    global _showing_game
-    _showing_game = False
 
 
 def get_state() -> dict:
     global _showing_custom_image, _active_idle_anim, _speaking, _thinking, _target_amp
     global _scanning_auspex, _scanning_noosphere, _searching_web, _looking_up_rules, _fetching_news, _retrieving_image, _targeting, _visualizing_music, _rolling_die, _die_result
     global _web_search_until, _rules_lookup_until, _news_fetch_until, _image_retrieval_until, _showing_alignment, _alignment_until
-    global _showing_game
     now = time.monotonic()
     with _state_lock:
         show_custom = _showing_custom_image
     return {
         "showing_custom_image": show_custom,
-        "showing_game": _showing_game,
+        "showing_game": console.current() is not None,
         "active_idle_anim": _active_idle_anim,
         "speaking": _speaking,
         "thinking": _thinking,

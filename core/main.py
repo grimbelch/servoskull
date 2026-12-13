@@ -107,8 +107,10 @@ def shutdown(sig=None, frame=None, *, exit_process: bool = False):
     except Exception:
         pass
     try:
-        from games.bardstale import agent as _bt_agent
-        _bt_agent.stop(wait=True)  # saves the game and closes the emulator cleanly
+        from games import console
+        game = console.current()
+        if game:
+            game.stop(wait=True)
     except Exception:
         pass
     for mod in (camera, temperature, eye_watch):
@@ -2242,24 +2244,43 @@ def _h_eye_style(intent, turn: _Turn) -> bool:
     return True
 
 
+def _h_doom(intent, turn: _Turn) -> bool:
+    from games import console
+    from games.doom import agent as doom
+
+    action = intent.args["action"]
+    if action == "stop":
+        reply = "Doom terminated. Returning to vigil." if console.stop(doom) else "Doom is already offline."
+    elif action in ("mute", "unmute"):
+        doom.set_narration(action == "unmute")
+        reply = "Commentary suspended." if action == "mute" else "Commentary resumed."
+    elif doom.is_running():
+        reply = "I am already on Phobos. Watch my eye."
+    else:
+        problem = console.start(doom, narrate=intent.args["narrate"])
+        reply = problem or "Entering the Hangar on Phobos. Watch my eye, my lord."
+    print(f"[skull] Doom -> {reply}")
+    _say(turn, reply)
+    return True
+
+
 def _h_bards_tale(intent, turn: _Turn) -> bool:
+    from games import console
     from games.bardstale import agent as bt
     if intent.args["action"] == "start":
         if bt.is_running():
             reply = "I am already in Skara Brae. Watch my eye."
         else:
             new_game = intent.args["new"] or not bt.can_resume()
-            problem = bt.start(_game_narrate, new_game=new_game)
+            problem = console.start(bt, _game_narrate, new_game=new_game)
             if problem:
                 print(f"[skull] Bard's Tale cannot start: {problem}")
                 reply = f"I cannot enter Skara Brae. {problem}"
             else:
-                display.start_game_display()
                 reply = ("A new party gathers at the Adventurers' Guild. Beginning the tale."
                          if new_game else "Resuming the tale where my party left off.")
     else:
-        bt.stop()
-        display.stop_game_display()
+        console.stop(bt)
         reply = "Game suspended. My progress is committed to the data-vaults."
     print(f"[skull] Bard's Tale -> {reply}")
     _say(turn, reply)
@@ -2489,6 +2510,9 @@ def _h_quiet_mode(intent, turn: _Turn) -> bool:
     result = brain._execute_tool(
         "set_quiet_mode", {"enabled": enabled}, role=_turn_role(turn), from_web=turn.from_web
     )
+    if enabled and quiet.is_silent():
+        from games.doom import agent as doom
+        doom.set_narration(False)
     print(f"[skull] {result}")
     # Speak the acknowledgement before falling silent, not after.
     _say(turn, result)
@@ -2844,6 +2868,7 @@ _LOCAL_INTENTS = (
     (intents.briefing, _h_briefing),
     (intents.screensaver, _h_screensaver),
     (intents.eye_style, _h_eye_style),
+    (intents.doom, _h_doom),
     (intents.bards_tale, _h_bards_tale),
     (intents.conversation_reset, _h_conversation_reset),
     (intents.spotify_control, _h_spotify_control),
@@ -2899,10 +2924,13 @@ _OWNER_ONLY_LOCAL_HANDLERS = frozenset({
 
 def _run_local_intents(turn: _Turn) -> bool:
     """Run the local intent table; True if the turn was finished without the model."""
-    from games.bardstale import agent as bt
+    from games import console
+    from games.doom import agent as doom
+    playing = console.current()
     ctx = intents.Context(
         screensavers=tuple(display.get_screensaver_names()),
-        game_running=bt.is_running(),
+        game_running=playing is not None and playing is not doom,
+        doom_running=playing is doom,
         awaiting_briefing=turn.briefing_awaiting,
         pending_maintenance=turn.pending_maintenance is not None,
         eye_styles=display.eye_style_phrases(),
@@ -2930,6 +2958,8 @@ def _deliver(ann: announcements.Announcement, on_wake) -> bool:
     """Speak one queued announcement. Returns True if the wake word interrupted it,
     in which case the ducking and speech-active state are left as on_wake() set them
     for the command that is about to be recorded."""
+    if ann.still_valid and not ann.still_valid():
+        return False
     if quiet.is_silent() and not ann.bypass_silent:
         print(f"[skull] Silent mode — dropping {ann.source} announcement.")
         # Worth knowing about later (the printer holds its own notice): lit on the
@@ -2946,7 +2976,15 @@ def _deliver(ann: announcements.Announcement, on_wake) -> bool:
         set_speech_active(True)
         if ann.duck_music:
             spotify_ctrl.duck()
-        wav = ann.wav if ann.wav is not None else tts.synthesize(ann.text)
+        if ann.wav is not None:
+            wav = ann.wav
+        elif ann.source == "doom":
+            # These lines recur across games. Reuse the same voice cache as boot phrases.
+            wav = tts.synthesize(ann.text, elevenlabs_fn=_eleven_cached)
+        else:
+            wav = tts.synthesize(ann.text)
+        if ann.still_valid and not ann.still_valid():
+            return False
         if ann.ping:
             sfx.play_blocking(ann.ping, config.VOICE_OUTPUT_DEVICE)
         eyes.on()

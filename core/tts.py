@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 import io
 import re
 import sys
@@ -292,18 +292,19 @@ def synthesize_stream(text: str) -> Iterator[tuple[int, bytes]]:
     yield from _stream_piper(text)
 
 
-def synthesize(text: str) -> bytes:
+def synthesize(text: str, *, elevenlabs_fn: Callable[[str], bytes] | None = None) -> bytes:
     """Convert text to WAV bytes using the configured TTS backend.
 
     When the backend is ElevenLabs but its quota is exhausted (or it otherwise
     fails), fall back to the local Piper model so the skull keeps talking — just
-    in its local voice rather than going silent.
+    in its local voice. Reusable lines can supply the phrase cache as
+    elevenlabs_fn and still follow the same cooldown and fallback rules.
     """
     global _elevenlabs_exhausted, _elevenlabs_retry_at
     if (config.TTS_BACKEND.lower() == "elevenlabs" and not _elevenlabs_exhausted
             and time.monotonic() >= _elevenlabs_retry_at):
         try:
-            return _synthesize_elevenlabs(text)
+            return (elevenlabs_fn or _synthesize_elevenlabs)(text)
         except Exception as e:
             if _is_quota_error(e):
                 print("[tts] ElevenLabs quota exhausted — falling back to local "

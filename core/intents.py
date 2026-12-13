@@ -28,6 +28,7 @@ class Context:
     awaiting_briefing: bool = False     # the skull just offered the morning briefing
     pending_maintenance: bool = False   # the skull just asked "confirm …? Speak yes"
     eye_styles: tuple[tuple[str, tuple[str, ...]], ...] = ()  # (style, spoken names) per eye design
+    doom_running: bool = False
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,32 @@ def screensaver(text: str, ctx: Context) -> Intent | None:
     if name not in ctx.screensavers:
         name = next((s for s in ctx.screensavers if s in text), None)
     return Intent("screensaver", {"name": name}) if name else None
+
+
+_DOOM_START = re.compile(
+    r"(?:let's |lets |go )?(?:play|start|launch|run|boot|load|begin)(?: up)? "
+    r"(?:game of |some )?(?:classic |original )?doom(?: game)?"
+    r"(?: (?:for me|on your eye|and narrate(?: it)?|with commentary))?"
+    r"(?: (quietly|silently|without (?:commentary|narration)))?"
+)
+
+
+def doom(text: str, ctx: Context) -> Intent | None:
+    """Whole commands only. Leave Doom metal, soundtracks and questions alone."""
+    t = re.sub(r"^(?:servo ?skull|o ?(?:7|seven)) ", "", normalize(text))
+    m = _DOOM_START.fullmatch(t)
+    if m:
+        return Intent("doom", {"action": "start", "narrate": not m.group(1)})
+    if re.fullmatch(r"(?:stop|end|exit|quit|close|halt) (?:playing )?doom(?: game)?", t):
+        return Intent("doom", {"action": "stop"})
+    if ctx.doom_running:
+        if re.fullmatch(r"(?:stop|end|exit|quit|halt) (?:playing|game|playing game)", t):
+            return Intent("doom", {"action": "stop"})
+        if re.fullmatch(r"(?:stop|mute|disable) (?:doom )?(?:narrating|narration|commentary)", t):
+            return Intent("doom", {"action": "mute"})
+        if re.fullmatch(r"(?:start|resume|enable|unmute) (?:doom )?(?:narrating|narration|commentary)", t):
+            return Intent("doom", {"action": "unmute"})
+    return None
 
 
 _BARDS_TALE = r"\bbards?['’]?s?\s*tales?\b"

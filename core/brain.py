@@ -2598,10 +2598,10 @@ def _respond_impl(user_text: str, speaker_name: str | None = None, on_tool_use=N
     if _is_wfrp and user_text and any(k in user_text.lower() for k in ["equip", "trapping", "weapon", "armour", "armor", "item", "gear", "carry"]):
         equip_hint = "\n\nCRITICAL DIRECTIVE: The user is asking about character equipment or status. You MUST call whfrp_lookup_character(name='[Character Name]') to read live equipment and weapon details from the SQLite database before responding! DO NOT call warhammer40k_rules or rely on conversation memory."
     try:
-        from games.bardstale import agent as _bt_agent
-        _bt_summary = _bt_agent.summary()
-        if _bt_summary:
-            game_ctx += "\n\nBARD'S TALE: " + _bt_summary
+        from games import console
+        playing = console.current()
+        if playing:
+            game_ctx += "\n\n" + playing.summary()
     except Exception:
         pass
     system_suffix = (date_ctx + game_ctx + speaker_ctx + equip_hint

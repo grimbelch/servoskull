@@ -27,6 +27,21 @@ You can activate the Servo Skull by speaking the active personality's wake word 
 
 ---
 
+## Doom on demand
+
+After the wake word, ask Omega-7 to play. His eye shows the live game with the
+map number at the top, health in red and armour in green. He starts at the
+Hangar each time and leaves the idle screensaver rotation alone.
+
+| Spoken command | What Omega-7 does |
+| :--- | :--- |
+| *"Play Doom"* | Plays the shareware episode and comments on what happens in his usual voice. |
+| *"Play Doom quietly"* | Starts a new session with commentary off. |
+| *"Stop narrating"* / *"Resume commentary"* | Changes narration for the current game. |
+| *"Stop Doom"* / *"Stop playing"* / *"Stop the game"* | Ends the session and releases the eye. |
+
+See [Doom setup](README.md#doom-on-demand) for the optional Pi packages.
+
 ## 🎲 The Bard's Tale (Omega-7 plays it himself)
 
 Omega-7 plays the 1985 Apple II *Bard's Tale* on an emulated Apple IIe, showing the

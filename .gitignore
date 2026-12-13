@@ -137,5 +137,8 @@ games/wfrp/rules/*
 games/roms/
 *.zip
 
+# Doom game data is installed separately.
+*.wad
+
 # editor/backup noise
 *.bak-*

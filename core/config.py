@@ -688,6 +688,11 @@ def set_display_rotation(degrees: float, relative: bool = False) -> str:
     return f"Display rotation set to {DISPLAY_FINE_ROTATION} degrees."
 
 
+# On-demand Doom player. The game data stays on the device.
+DOOM_WAD = _cfg("DOOM_WAD", "/usr/share/games/doom/doom1.wad")
+DOOM_NARRATE_SECS = float(_cfg("DOOM_NARRATE_SECS", "22"))
+DOOM_MAX_MINUTES = float(_cfg("DOOM_MAX_MINUTES", "25"))
+
 # ── The Bard's Tale (games/bardstale) — Omega-7 plays it himself on an emulated Apple IIe ──
 # hybrid: a rule-based autopilot plays; the model only voices commentary and handles
 # rare or unfamiliar screens (cents per hour). llm: the model decides every move, one

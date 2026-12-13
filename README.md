@@ -66,7 +66,7 @@ Despite packing neural speaker verification, aligned face recognition, 48 proced
 
 ### Engineering Highlights
 - **Lean Edge Inference Footprint:** Wake-word inference (`openWakeWord`), speech slicing (`Silero VAD`), neural speaker embeddings (`WeSpeaker ResNet34-LM` / `CAM++`), and optional custom face embedders run on `onnxruntime` CPU sessions (`allow_spinning=0` on VAD, speaker ID, and custom face sessions, with CPU memory arena disabled on speaker ID), while bundled YuNet + SFace run on OpenCV DNN (`cv2.dnn`) — keeping live RSS around ~293 MiB on a 2 GiB Pi 5 with zero PyTorch dependencies.
-- **29 Zero-Latency Local Intents (`core/intents.py`):** Dice rolls, Spotify transport/volume, eye styles, screensavers, *Bard's Tale* launch/stop, personality switches, volume/mic/wake tuning, quiet hours, and confirmations resolve deterministically on-device without waiting for an LLM round-trip.
+- **Local intents (`core/intents.py`)** handle dice rolls, Spotify transport and volume, eye styles, screensavers, *Doom* and *Bard's Tale* controls, personality switches, volume, mic and wake tuning, quiet hours, and confirmations on the device.
 - **Sentence-Streamed Replies & Prompt Caching (`core/llm.py`, `core/speech_stream.py`):** Claude responses stream directly into sentence chunks for TTS playback while the remainder is still generating, keeping perceived response latency tight while caching the static persona prompt.
 - **Appliance Hardening:** Systemd watchdog integration (`core/watchdog.py`, fed exclusively from the main loop), Pi 5 thermal monitoring (`≥ 80°C` spoken alerts), firmware under-voltage detection (`vcgencmd get_throttled`), SQLite WAL storage under `~/.config/omega7/state.db`, and atomic crash-safe writes for profiles and galleries.
 
@@ -153,6 +153,21 @@ Multiple waiting tasks take turns on the right eye. Held alerts clear when you s
 - **Necromunda (`games/necromunda/`):** Reproducible SQLite rules database rebuilt from your PDFs (`python -m games.necromunda.extract.ingest`), gang-book support (equipment, skills, weapon traits, trading post), attack resolvers, and **3D tumbling Injury, Ammo/Firepower, and Scatter dice** rendered on the eye HUD.
 - **Warhammer 40,000, NetEA & NetEpic:** Fast offline Markdown rule search for 40k (ingested from your own PDFs) plus bundled fan-made **NetEpic** and **Net Epic Armageddon** libraries.
 
+### Doom on demand
+
+Say *"Play Doom"* to watch Omega-7 play the eight main maps of the shareware episode on his eye. He follows map waypoints and reacts to live game state. He starts each map with a fresh inventory and retries once if he dies or gets stuck. *"Stop Doom"* ends the session. Idle time never starts a game.
+
+His usual voice reads short reactions to events such as picking up a key, spotting an imp or taking damage. Game audio stays off. Commentary pauses during sleep hours and Spotify playback. The idle chatter mute stays as configured. Say *"Play Doom quietly"* for a game without commentary, or *"Stop narrating"* and *"Resume commentary"* while he plays.
+
+On a 64-bit Pi with Debian's `non-free` repository enabled, run these optional setup commands from the project root.
+
+```sh
+sudo apt-get install --no-install-recommends doom-wad-shareware
+.venv/bin/python -m pip install --only-binary=:all: vizdoom==1.3.3
+```
+
+The game data stays on the Pi. `DOOM_WAD` defaults to `/usr/share/games/doom/doom1.wad`. The default minimum gap between comments is 22 seconds (`DOOM_NARRATE_SECS`) and the session limit is 25 minutes (`DOOM_MAX_MINUTES`). Set either to zero to disable commentary or the time limit, respectively.
+
 ### Autonomous *The Bard's Tale* (1985, Apple IIe)
 Tell Omega-7 *"Play Bard's Tale"* and it boots an emulated **Apple IIe** inside MAME (`games/bardstale/`), projects the live game viewport onto its circular eye display (with keypresses above and current objective below), and explores Skara Brae by itself while delivering occasional dry Mechanicus commentary aloud.
 - **`BARDSTALE_MODE=hybrid` (default):** A deterministic autopilot reads Apple IIe RAM & screen text for movement, combat, healing, and Guild recovery while Claude narrates highlights and rescues rare menus — costing only cents per hour.
@@ -221,11 +236,12 @@ See [`Commands.md`](Commands.md) for the extended command guide. Highlights:
 </details>
 
 <details>
-<summary><b>🎲 Tabletop Rules, 3D Dice &amp; The Bard's Tale</b></summary>
+<summary><b>🎲 Tabletop Rules, 3D Dice, Doom &amp; The Bard's Tale</b></summary>
 
 - **Active Game:** *"We are playing Necromunda"* · *"We're playing WFRP"* · *"We are playing Warhammer 40k"*
 - **3D &amp; Standard Dice:** *"Roll 2d6"* · *"Roll three injury dice"* · *"Roll a scatter die"* · *"Roll 5 armor saves"* *(with 40k active)*
 - **Rules Lookups:** *"What does Blaze do in Necromunda?"* · *"Look up plasma pistol Trading Post cost"* · *"Explain Oath of Moment in 40k"* *(with 40k active)*
+- **Doom** · *"Play Doom"* · *"Stop narrating"* · *"Resume commentary"* · *"Stop Doom"*
 - **The Bard's Tale:** *"Play Bard's Tale"* · *"Start a new game of Bard's Tale"* · *"Stop playing"*
 
 </details>
@@ -321,7 +337,7 @@ Copyrighted Games Workshop and Cubicle 7 rulebook text is **not** distributed in
 
 ```text
 core/                        Main Python application package
-  main.py                    Wake-word loop, 29 local intent handlers, main-loop scheduler
+  main.py                    Wake-word loop, local intent handlers, main-loop scheduler
   brain.py / tools_schema.py Claude conversation, 50+ tools, dynamic persona & identity prompts
   llm.py / speech_stream.py  Anthropic streaming client (prompt caching) & sentence slicer
   wake_word.py / vad.py      openWakeWord ONNX & Silero VAD speech slicing
@@ -348,10 +364,11 @@ personalities/               Modular voice/display/tool personas
   omega7/                    Omega-7: 11 eye styles, 28 classic + 20 lore screensavers, boot glyph
   jax/                       Jax: Golden Retriever persona, sound pack & canine display
 
-games/                       Tabletop rules engines & retro game agent
+games/                       Tabletop rules engines & retro game agents
   wfrp/                      WFRP 4e GM engine, SQLite rules, campaign state & Foundry VTT MCP bridge
   necromunda/                Necromunda SQLite rules, gang books, dice & attack resolver
   bardstale/                 Autonomous Apple IIe The Bard's Tale player (MAME + hybrid bot)
+  doom/                      On-demand ViZDoom player, round display and commentary
   netea/ & netepic/          Bundled fan-made Epic rulesets
   ingest_pdf.py              Offline PDF-to-Markdown rulebook ingestion tool
 
