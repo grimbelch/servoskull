@@ -512,12 +512,32 @@ def _new_session() -> str:
     return key
 
 
+def _bridge_token_valid(key: str) -> bool:
+    """The Home Assistant panel's long-lived service credential.
+
+    Browser sessions expire after _SESSION_MAX_AGE, but the HA bridge is a
+    headless integration with nobody to re-enter an eye code. Its token lives in
+    ha_bridge_credentials.json (0600); deleting that file revokes it.
+    """
+    import hmac
+    try:
+        data = json.loads(config.data_path("ha_bridge_credentials.json").read_text(encoding="utf-8"))
+        token = data.get("token") if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return False
+    if not isinstance(token, str) or len(token) < 32:
+        return False
+    return hmac.compare_digest(key.encode("utf-8"), token.encode("utf-8"))
+
+
 def _session_valid(key: str) -> bool:
     if not key:
         return False
     with _auth_lock:
         created = _load_sessions().get(_session_hash(key))
-    return created is not None and time.time() - created <= _SESSION_MAX_AGE
+    if created is not None and time.time() - created <= _SESSION_MAX_AGE:
+        return True
+    return _bridge_token_valid(key)
 
 
 def _revoke_session(key: str) -> bool:
